@@ -1,0 +1,106 @@
+import { z } from "zod";
+
+/**
+ * Environment variable schema and validation.
+ *
+ * This is the single source of truth for what environment variables the
+ * application requires. It is imported once (see `env` export below) and
+ * validated eagerly at process startup — if a required variable is missing
+ * or malformed, the process fails fast with a readable error instead of
+ * surfacing a confusing runtime error deep in application code.
+ */
+const isSecureProductionUrl = (value: string) => {
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "https:" || ["localhost", "127.0.0.1", "::1"].includes(parsed.hostname);
+  } catch {
+    return false;
+  }
+};
+
+const envSchema = z
+  .object({
+    NODE_ENV: z
+      .enum(["development", "test", "production"])
+      .default("development"),
+
+    APP_URL: z.string().url().default("http://localhost:3000"),
+    APP_NAME: z.string().min(1).default("Prinesha Lifestyle"),
+
+    DATABASE_URL: z
+      .string()
+      .min(1, "DATABASE_URL is required")
+      .refine((url) => url.startsWith("postgresql://") || url.startsWith("postgres://"), {
+        message: "DATABASE_URL must be a PostgreSQL connection string",
+      }),
+
+    AUTH_SECRET: z
+      .string()
+      .min(32, "AUTH_SECRET must be at least 32 characters"),
+    AUTH_URL: z.string().url().optional(),
+    AUTH_TRUST_HOST: z
+      .enum(["true", "false"])
+      .default("true")
+      .transform((v) => v === "true"),
+
+    LOG_LEVEL: z
+      .enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"])
+      .default("info"),
+  })
+  .superRefine((value, ctx) => {
+    if (value.NODE_ENV === "production") {
+      if (!value.AUTH_URL) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["AUTH_URL"],
+          message: "AUTH_URL is required in production",
+        });
+      }
+
+      if (!isSecureProductionUrl(value.APP_URL)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["APP_URL"],
+          message: "APP_URL must use https:// in production unless it targets localhost",
+        });
+      }
+
+      if (value.AUTH_URL && !isSecureProductionUrl(value.AUTH_URL)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["AUTH_URL"],
+          message: "AUTH_URL must use https:// in production unless it targets localhost",
+        });
+      }
+    }
+  });
+
+export type Env = z.infer<typeof envSchema>;
+
+let cachedEnv: Env | undefined;
+
+/**
+ * Validates and returns the process environment. Throws with an aggregated,
+ * human-readable message on failure. Cached after the first successful
+ * validation so repeated imports don't re-parse `process.env`.
+ */
+function loadEnv(): Env {
+  if (cachedEnv) return cachedEnv;
+
+  const parsed = envSchema.safeParse(process.env);
+
+  if (!parsed.success) {
+    const formatted = parsed.error.issues
+      .map((issue) => `  • ${issue.path.join(".")}: ${issue.message}`)
+      .join("\n");
+
+    throw new Error(
+      `Invalid environment variables:\n${formatted}\n\nCheck your .env file against .env.example.`,
+    );
+  }
+
+  cachedEnv = parsed.data;
+  return cachedEnv;
+}
+
+export const env = loadEnv();
