@@ -1,8 +1,8 @@
-import { z } from "zod";
-import type { Prisma } from "@prisma/client";
-import { uuidSchema } from "@/validators/common.validators";
+import { z } from 'zod';
+import type { Prisma } from '@prisma/client';
+import { uuidSchema } from '@/validators/common.validators';
 
-export const productStatusSchema = z.enum(["DRAFT", "ACTIVE", "ARCHIVED"]);
+export const productStatusSchema = z.enum(['DRAFT', 'ACTIVE', 'ARCHIVED']);
 
 const productMetadataValueSchema: z.ZodType<Prisma.JsonValue> = z.lazy(() =>
   z.union([
@@ -12,7 +12,7 @@ const productMetadataValueSchema: z.ZodType<Prisma.JsonValue> = z.lazy(() =>
     z.null(),
     z.array(productMetadataValueSchema),
     z.record(z.string(), productMetadataValueSchema),
-  ]),
+  ])
 );
 
 export const productImageSchema = z.object({
@@ -69,10 +69,14 @@ export const productQuerySchema = z.object({
   categoryId: uuidSchema.optional(),
   minPrice: z.coerce.number().nonnegative().optional(),
   maxPrice: z.coerce.number().nonnegative().optional(),
+  /** Admin list only — the public catalog route never sets this, so it
+   * always sees `deletedAt: null`. Lets an admin find archived products in
+   * order to restore them. */
+  includeArchived: z.coerce.boolean().optional(),
   page: z.coerce.number().int().min(1).default(1),
   pageSize: z.coerce.number().int().min(1).max(100).default(20),
-  sortBy: z.enum(["name", "slug", "defaultPrice", "createdAt", "updatedAt"]).optional(),
-  sortDirection: z.enum(["asc", "desc"]).default("asc"),
+  sortBy: z.enum(['name', 'slug', 'defaultPrice', 'createdAt', 'updatedAt']).optional(),
+  sortDirection: z.enum(['asc', 'desc']).default('asc'),
 });
 
 export type ProductCreateInput = z.infer<typeof productCreateSchema>;

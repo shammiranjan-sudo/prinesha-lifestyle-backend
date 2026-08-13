@@ -637,6 +637,8 @@ model Order {
   @@index([status, createdAt])
   @@index([deletedAt])
   @@index([guestEmail])
+  @@index([paymentStatus])
+  @@index([paymentStatus, createdAt])
 }
 
 /// Append-only audit trail of every order-status transition. Written in the
@@ -790,6 +792,7 @@ model Review {
   @@index([productId])
   @@index([customerId])
   @@index([deletedAt])
+  @@index([published])
 }
 
 model Discount {

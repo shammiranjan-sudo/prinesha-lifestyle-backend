@@ -2,11 +2,17 @@ import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from '@/lib/errors';
 import { ROLES } from '@/constants';
+import {
+  ADMIN_ASSIGNABLE_ORDER_STATUSES,
+  INVENTORY_RELEASING_ORDER_STATUSES,
+  isValidOrderStatusTransition,
+} from '@/constants/order-status.constants';
 import { createLogger } from '@/lib/logger';
 import { OrderRepository } from '@/repositories/order.repository';
 import type { AuthenticatedUser } from '@/types';
 import type {
   OrderCreateInput,
+  AdminOrderQueryInput,
   AdminOrderStatusUpdateInput,
   OrderQueryInput,
 } from '@/validators/order.validators';
@@ -96,18 +102,29 @@ function roundCurrency(value: number) {
   return Math.round(value * 100) / 100;
 }
 
-function mapPaymentStatus(status: OrderStatus): PaymentStatus {
-  switch (status) {
-    case 'PAID':
-    case 'COMPLETED':
-      return 'COMPLETED';
-    case 'FAILED':
-      return 'FAILED';
-    case 'REFUNDED':
-      return 'REFUNDED';
-    default:
-      return 'PENDING';
+/**
+ * Derives the `paymentStatus` side-effect (if any) of an *admin-initiated*
+ * order-status transition. Deliberately conservative: fulfillment-only
+ * transitions (`PROCESSING`, `CONFIRMED`, `PACKED`, `SHIPPED`, `DELIVERED`,
+ * `COMPLETED`, `CANCELLED`) never touch `paymentStatus` at all — an admin
+ * marking an order "delivered" must never have the side effect of also
+ * marking it "paid". Only `FAILED` and `REFUNDED` have an unambiguous
+ * payment implication. This is what actually enforces "an admin cannot mark
+ * an unpaid order as paid": `PAID` is never a value this function — or
+ * `ADMIN_ASSIGNABLE_ORDER_STATUSES` — can produce; only
+ * `PaymentService.verifyPayment`/`reconcileFromWebhook` ever set it.
+ */
+function derivePaymentStatusForAdminTransition(
+  currentPaymentStatus: PaymentStatus,
+  nextOrderStatus: OrderStatus
+): PaymentStatus {
+  if (nextOrderStatus === OrderStatus.FAILED) {
+    return PaymentStatus.FAILED;
   }
+  if (nextOrderStatus === OrderStatus.REFUNDED) {
+    return PaymentStatus.REFUNDED;
+  }
+  return currentPaymentStatus;
 }
 
 export class OrderService {
@@ -620,11 +637,81 @@ export class OrderService {
     return this.shapeOrderDetail(order);
   }
 
-  async listAdminOrders(user: AuthenticatedUser, query: OrderQueryInput) {
+  /**
+   * Admin view of one customer's order history — same underlying query as
+   * `listCustomerOrders` (`OrderRepository.getCustomerOrders`), but keyed by
+   * a `customerId` the admin supplies rather than one derived from the
+   * caller's own session, and gated by `assertAdmin` instead of
+   * `assertCustomer`. Used by `AdminCustomerService`/`GET
+   * /api/admin/customers/[id]/orders`.
+   */
+  async listOrdersForCustomerAdmin(
+    user: AuthenticatedUser,
+    customerId: string,
+    query: OrderQueryInput
+  ) {
     this.assertAdmin(user);
     const page = query.page ?? 1;
     const pageSize = query.pageSize ?? 20;
-    const result = await this.repository.getAdminOrders(page, pageSize);
+    const result = await this.repository.getCustomerOrders(customerId, page, pageSize);
+
+    return {
+      items: result.items.map((item) => ({
+        id: item.id,
+        orderNumber: item.orderNumber,
+        status: item.status,
+        paymentStatus: item.paymentStatus,
+        total: normalizeDecimal(item.total),
+        subtotal: normalizeDecimal(item.subtotal),
+        shippingFee: normalizeDecimal(item.shippingFee),
+        tax: normalizeDecimal(item.tax),
+        discountAmount: normalizeDecimal(item.discountAmount),
+        couponCode: item.couponCode,
+        createdAt: item.createdAt,
+        updatedAt: item.updatedAt,
+        items: item.items.map((orderItem) => ({
+          id: orderItem.id,
+          productName: orderItem.productName,
+          sku: orderItem.sku,
+          variantName: orderItem.variantName,
+          quantity: orderItem.quantity,
+          lineTotal: normalizeDecimal(orderItem.lineTotal),
+        })),
+      })),
+      page,
+      pageSize,
+      total: result.total,
+      totalPages: Math.max(1, Math.ceil(result.total / pageSize)),
+    };
+  }
+
+  async listAdminOrders(user: AuthenticatedUser, query: AdminOrderQueryInput) {
+    this.assertAdmin(user);
+    const page = query.page ?? 1;
+    const pageSize = query.pageSize ?? 20;
+
+    const where: Prisma.OrderWhereInput = {};
+    if (query.status) {
+      where.status = query.status;
+    }
+    if (query.paymentStatus) {
+      where.paymentStatus = query.paymentStatus;
+    }
+    if (query.dateFrom || query.dateTo) {
+      where.createdAt = {
+        ...(query.dateFrom ? { gte: query.dateFrom } : {}),
+        ...(query.dateTo ? { lte: query.dateTo } : {}),
+      };
+    }
+    if (query.search) {
+      where.OR = [
+        { orderNumber: { contains: query.search, mode: 'insensitive' } },
+        { guestEmail: { contains: query.search, mode: 'insensitive' } },
+        { customer: { email: { contains: query.search, mode: 'insensitive' } } },
+      ];
+    }
+
+    const result = await this.repository.getAdminOrders(page, pageSize, where);
     return {
       items: result.items.map((item) => ({
         id: item.id,
@@ -653,6 +740,26 @@ export class OrderService {
     return this.shapeOrderDetail(order);
   }
 
+  /**
+   * Admin-driven fulfillment status transition. Three safeguards, all
+   * required by the production order state machine:
+   *
+   *  1. `nextStatus` must be in `ADMIN_ASSIGNABLE_ORDER_STATUSES` — `PAID`
+   *     is not in that list, so an admin can never mark an order paid by
+   *     fiat; only `PaymentService` (client-verify / Razorpay webhook) ever
+   *     sets `PAID`, and both paths are already audited.
+   *  2. The transition from the order's *current* status must be listed in
+   *     `ORDER_STATUS_TRANSITIONS` — arbitrary jumps (e.g. `PENDING` straight
+   *     to `DELIVERED`) are rejected.
+   *  3. `derivePaymentStatusForAdminTransition` only ever touches
+   *     `paymentStatus` for `FAILED`/`REFUNDED` targets — every other
+   *     transition leaves it exactly as it was.
+   *
+   * Cancelling or failing an order also releases its reserved inventory
+   * (`releaseInventoryForOrder`, writing `InventoryTransaction` `RELEASE`
+   * rows) in the same transaction as the status change, so stock and order
+   * state can never drift apart.
+   */
   async updateAdminOrderStatus(
     user: AuthenticatedUser,
     orderId: string,
@@ -665,11 +772,49 @@ export class OrderService {
     }
 
     const nextStatus = OrderStatus[input.status as keyof typeof OrderStatus];
-    const paymentStatus = mapPaymentStatus(nextStatus);
-    const updated = await this.repository.updateOrderStatus(order.id, nextStatus, paymentStatus, {
-      actorType: OrderStatusActorType.ADMIN,
-      actorId: user.id,
+
+    if (!ADMIN_ASSIGNABLE_ORDER_STATUSES.includes(nextStatus)) {
+      throw new ConflictError(`Admins cannot set order status to ${nextStatus}`);
+    }
+
+    if (!isValidOrderStatusTransition(order.status, nextStatus)) {
+      throw new ConflictError(`Cannot transition order from ${order.status} to ${nextStatus}`);
+    }
+
+    const nextPaymentStatus = derivePaymentStatusForAdminTransition(
+      order.paymentStatus,
+      nextStatus
+    );
+
+    const updated = await this.repository.runInTransaction(async (tx) => {
+      const result = await this.repository.updateOrderStatus(
+        order.id,
+        nextStatus,
+        nextPaymentStatus,
+        {
+          actorType: OrderStatusActorType.ADMIN,
+          actorId: user.id,
+          reason: input.reason,
+        },
+        tx
+      );
+
+      if (INVENTORY_RELEASING_ORDER_STATUSES.includes(nextStatus)) {
+        await this.repository.releaseInventoryForOrder(
+          order.id,
+          input.reason ?? `Order ${nextStatus.toLowerCase()} by admin`,
+          tx
+        );
+      }
+
+      return result;
     });
+
+    log.info(
+      { orderId: order.id, from: order.status, to: nextStatus, actorId: user.id },
+      'Admin updated order status'
+    );
+
     return this.shapeOrderDetail({
       ...order,
       ...updated,

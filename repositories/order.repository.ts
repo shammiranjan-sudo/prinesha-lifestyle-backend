@@ -242,6 +242,43 @@ export class OrderRepository {
     return inventory;
   }
 
+  /**
+   * Releases every reserved unit for an order back to on-hand stock and
+   * writes a matching `InventoryTransaction` (type `RELEASE`) per line, in
+   * the same transaction as the order-status change that triggers it (an
+   * order moving to `CANCELLED`/`FAILED` — see
+   * `INVENTORY_RELEASING_ORDER_STATUSES` and
+   * `OrderService.updateAdminOrderStatus`). Callers must run this inside an
+   * existing transaction (`client`) so the release and the status change
+   * commit or roll back together.
+   */
+  async releaseInventoryForOrder(orderId: string, reason: string, client?: DbClient) {
+    const db = getClient(client);
+    const items = await db.orderItem.findMany({
+      where: { orderId },
+      select: { variantId: true, quantity: true },
+    });
+
+    for (const item of items) {
+      const inventory = await db.inventory.update({
+        where: { variantId: item.variantId },
+        data: { quantity: { increment: item.quantity } },
+      });
+
+      await db.inventoryTransaction.create({
+        data: {
+          variant: { connect: { id: item.variantId } },
+          type: InventoryTransactionType.RELEASE,
+          quantityDelta: item.quantity,
+          quantityAfter: inventory.quantity,
+          order: { connect: { id: orderId } },
+          reference: orderId,
+          note: reason,
+        },
+      });
+    }
+  }
+
   async getCustomerOrders(customerId: string, page: number, pageSize: number) {
     const skip = (page - 1) * pageSize;
     const [items, total] = await Promise.all([
@@ -295,11 +332,13 @@ export class OrderRepository {
     });
   }
 
-  async getAdminOrders(page: number, pageSize: number) {
+  async getAdminOrders(page: number, pageSize: number, where: Prisma.OrderWhereInput = {}) {
     const skip = (page - 1) * pageSize;
+    const combinedWhere: Prisma.OrderWhereInput = { deletedAt: null, ...where };
+
     const [items, total] = await Promise.all([
       prisma.order.findMany({
-        where: { deletedAt: null },
+        where: combinedWhere,
         orderBy: [{ createdAt: 'desc' }],
         skip,
         take: pageSize,
@@ -312,7 +351,7 @@ export class OrderRepository {
           shipments: true,
         },
       }),
-      prisma.order.count({ where: { deletedAt: null } }),
+      prisma.order.count({ where: combinedWhere }),
     ]);
 
     return { items, total };
