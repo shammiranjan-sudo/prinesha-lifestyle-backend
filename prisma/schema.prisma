@@ -188,46 +188,69 @@ model VerificationToken {
   @@index([identifier])
 }
 
-/// Persistent, queryable server-side record of a login — separate from
-/// Auth.js's own `Session` model (unused for the JWT session strategy this
-/// app runs). Written best-effort on sign-in for audit/revocation purposes;
-/// does not participate in session validation, so it cannot break login.
+/// Persistent, queryable server-side record of a login — this is what gives
+/// the otherwise-stateless Auth.js JWT session real server-side
+/// revocability. `sessionTokenHash` is a SHA-256 digest of a separate opaque
+/// value (not the row's primary key, and not bcrypt — this is a
+/// high-entropy random token, not a password, so a fast deterministic hash
+/// is correct here: it needs an indexed O(1) lookup on every authenticated
+/// request, which a per-hash-salted algorithm like bcrypt cannot support).
+/// The raw value is the identifier embedded in the JWT's `loginSessionToken`
+/// claim; `lib/auth/rbac.ts`'s `requireAuthenticatedUser` hashes the claim
+/// and looks a session up by it on every authenticated request, rejecting
+/// when revoked or expired. Written by `authorize()` in `lib/auth/auth.ts`
+/// on every successful credentials login — including admin/staff logins,
+/// which use this exact same mechanism and are further restricted only by
+/// RBAC on top of it, not by a different session model.
 model LoginSession {
-  id           String    @id @default(uuid()) @db.Uuid
-  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  userId       String    @db.Uuid
-  sessionToken String    @unique
-  ipAddress    String?
-  userAgent    String?
-  createdAt    DateTime  @default(now())
-  lastSeenAt   DateTime  @default(now())
-  expiresAt    DateTime
-  revokedAt    DateTime?
+  id               String         @id @default(uuid()) @db.Uuid
+  user             User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId           String         @db.Uuid
+  sessionTokenHash String         @unique
+  ipAddress        String?
+  userAgent        String?
+  createdAt        DateTime       @default(now())
+  lastSeenAt       DateTime       @default(now())
+  expiresAt        DateTime
+  revokedAt        DateTime?
+  revokedReason    String?
+  refreshTokens    RefreshToken[]
 
   @@index([userId])
   @@index([userId, revokedAt])
   @@index([expiresAt])
 }
 
-/// Schema-only foundation for a future refresh-token flow. Only a hash is
-/// ever stored — raw tokens must never be persisted. `family` groups tokens
-/// issued from the same original login so reuse-after-rotation can be
-/// detected once an issuance flow is built.
+/// A refresh-token rotation chain, bound to the `LoginSession` it was issued
+/// under. Only `tokenHash` — a SHA-256 digest, same reasoning as
+/// `LoginSession.sessionTokenHash` above — is ever persisted; the raw token
+/// exists only transiently in `services/session.service.ts` and the
+/// httpOnly cookie it's returned in, never in a log line or this table.
+/// `family` stays constant across every rotation descending from the same
+/// original issuance, so reuse of any token in an already-rotated chain can
+/// be detected and the whole family + its `LoginSession` revoked at once
+/// (see `SessionService.rotateRefreshToken`). `replacedBy` records which
+/// token a rotated-away token was replaced by, for audit purposes.
 model RefreshToken {
-  id         String    @id @default(uuid()) @db.Uuid
-  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  userId     String    @db.Uuid
-  tokenHash  String    @unique
-  family     String    @default(uuid()) @db.Uuid
-  expiresAt  DateTime
-  revokedAt  DateTime?
-  replacedBy String?   @db.Uuid
-  createdAt  DateTime  @default(now())
+  id             String       @id @default(uuid()) @db.Uuid
+  user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId         String       @db.Uuid
+  loginSession   LoginSession @relation(fields: [loginSessionId], references: [id], onDelete: Cascade)
+  loginSessionId String       @db.Uuid
+  tokenHash      String       @unique
+  family         String       @default(uuid()) @db.Uuid
+  expiresAt      DateTime
+  revokedAt      DateTime?
+  revokedReason  String?
+  replacedBy     String?      @db.Uuid
+  createdAt      DateTime     @default(now())
 
   @@index([userId])
   @@index([userId, revokedAt])
+  @@index([loginSessionId])
   @@index([family])
   @@index([expiresAt])
+  @@index([replacedBy])
 }
 
 model Customer {
