@@ -57,6 +57,33 @@ export class PaymentRepository {
     });
   }
 
+  /**
+   * Looks up an order by id with no ownership filter — safe only because
+   * the guest payment-ownership resolver in `PaymentService` additionally
+   * requires `guestAccessTokenHash` to be set and verifies the caller's
+   * token against it via `bcrypt.compare` before treating the order as
+   * resolved. Never use this for the authenticated-customer path; use
+   * `findOrderForCustomer`, which enforces ownership in the query itself.
+   */
+  async findOrderById(orderId: string, client?: DbClient) {
+    const db = getClient(client);
+    return db.order.findFirst({
+      where: {
+        id: orderId,
+        deletedAt: null,
+      },
+      select: {
+        id: true,
+        customerId: true,
+        status: true,
+        paymentStatus: true,
+        total: true,
+        currency: true,
+        guestAccessTokenHash: true,
+      },
+    });
+  }
+
   async findPaymentByOrderId(orderId: string, client?: DbClient) {
     const db = getClient(client);
     return db.payment.findFirst({

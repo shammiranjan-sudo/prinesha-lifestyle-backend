@@ -1,5 +1,8 @@
+import crypto from 'crypto';
+import bcrypt from 'bcryptjs';
 import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from '@/lib/errors';
 import { ROLES } from '@/constants';
+import { createLogger } from '@/lib/logger';
 import { OrderRepository } from '@/repositories/order.repository';
 import type { AuthenticatedUser } from '@/types';
 import type {
@@ -7,6 +10,7 @@ import type {
   AdminOrderStatusUpdateInput,
   OrderQueryInput,
 } from '@/validators/order.validators';
+import type { GuestAddressInput, GuestCheckoutInput } from '@/validators/guest-checkout.validators';
 import {
   Prisma,
   OrderStatus,
@@ -14,6 +18,8 @@ import {
   PaymentStatus,
   ShipmentStatus,
 } from '@prisma/client';
+
+const log = createLogger('service:order');
 
 type OrderItemShape = {
   id: string;
@@ -55,6 +61,10 @@ type OrderDetailShape = {
   items: OrderItemShape[];
   shippingAddress?: unknown;
   billingAddress?: unknown;
+  shippingAddressSnapshot?: unknown;
+  billingAddressSnapshot?: unknown;
+  guestEmail?: string | null;
+  guestPhone?: string | null;
   payments?: Array<{
     id: string;
     status: string;
@@ -365,8 +375,194 @@ export class OrderService {
 
       await this.repository.clearCartItems(cart.id, tx);
 
-      return this.getOrderDetail(order.id);
+      return this.getOrderDetail(order.id, tx);
     });
+  }
+
+  /**
+   * Guest equivalent of `createOrder`. Deliberately kept as a separate,
+   * parallel method rather than folded into `createOrder` behind a
+   * conditional: `createOrder`'s existing behavior for authenticated
+   * customers must not change in any way, and the two flows differ in real
+   * structural ways (an `Address` FK vs. an immutable JSON snapshot, a
+   * `Customer` connect vs. bare contact fields). What *is* shared — pricing,
+   * tax, coupon validation, inventory re-checking, idempotent order
+   * creation, atomic inventory reservation, payment/shipment stub creation —
+   * all runs through the exact same private helpers `createOrder` uses, so
+   * the two flows can never compute a different total for the same cart.
+   *
+   * No `Customer` row is created or required. Returns the order detail plus
+   * a one-time `guestAccessToken` (raw) — this is the only moment the raw
+   * token is ever available; only its bcrypt hash is persisted
+   * (`Order.guestAccessTokenHash`), so it cannot be recovered later, only
+   * re-verified.
+   */
+  async createGuestOrder(guestToken: string, input: GuestCheckoutInput) {
+    return this.repository.runInTransaction(async (tx) => {
+      const cart = await this.repository.findGuestCartWithItems(guestToken, tx);
+      if (!cart) {
+        throw new NotFoundError('Cart');
+      }
+
+      if (!cart.items.length) {
+        throw new ValidationError('Cart is empty');
+      }
+
+      const subtotal = this.calculateSubtotal(cart.items);
+      const coupon = cart.discount
+        ? {
+            id: cart.discount.id,
+            code: cart.discount.code,
+            type: cart.discount.type,
+            amount: cart.discount.amount,
+            percentage: cart.discount.percentage,
+            active: cart.discount.active,
+            startsAt: cart.discount.startsAt,
+            endsAt: cart.discount.endsAt,
+          }
+        : null;
+
+      this.validateCoupon(coupon, subtotal);
+      const discountAmount = this.calculateDiscount(subtotal, coupon);
+      const tax = this.calculateTax(cart.items);
+      const shippingFee = this.calculateShipping(subtotal);
+      const total = roundCurrency(subtotal - discountAmount + tax + shippingFee);
+
+      for (const item of cart.items) {
+        const inventory = item.variant.inventory?.quantity ?? 0;
+        if (inventory < item.quantity) {
+          throw new ConflictError('Insufficient inventory for requested quantity');
+        }
+      }
+
+      const billingAddress: GuestAddressInput = input.billingSameAsShipping
+        ? input.shippingAddress
+        : (input.billingAddress ?? input.shippingAddress);
+
+      const orderNumber = `ORD-${Date.now()}-${Math.floor(Math.random() * 1000000)
+        .toString()
+        .padStart(6, '0')}`;
+      const rawGuestAccessToken = crypto.randomBytes(24).toString('base64url');
+      const guestAccessTokenHash = await bcrypt.hash(rawGuestAccessToken, 10);
+
+      let order;
+      try {
+        order = await this.repository.createOrder(
+          {
+            orderNumber,
+            idempotencyKey: cart.id,
+            status: OrderStatus.PENDING,
+            paymentStatus: PaymentStatus.PENDING,
+            currency: 'INR',
+            subtotal,
+            tax,
+            shippingFee,
+            discountAmount,
+            total,
+            couponCode: coupon?.code ?? null,
+            shippingMethod: null,
+            estimatedDeliveryDate: null,
+            discount: coupon ? { connect: { id: coupon.id } } : undefined,
+            guestEmail: input.email,
+            guestPhone: input.phone,
+            guestAccessTokenHash,
+            shippingAddressSnapshot: input.shippingAddress,
+            billingAddressSnapshot: billingAddress,
+          },
+          tx
+        );
+      } catch (error) {
+        if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+          throw new ConflictError('An order for this cart has already been created');
+        }
+        throw error;
+      }
+
+      for (const item of cart.items) {
+        await this.repository.reserveInventory(item.variant.id, item.quantity, order.id, tx);
+        await this.repository.createOrderItem(
+          {
+            order: { connect: { id: order.id } },
+            variant: { connect: { id: item.variant.id } },
+            productName: item.variant.product.name,
+            sku: item.variant.sku,
+            variantName: item.variant.name,
+            productImage: null,
+            quantity: item.quantity,
+            unitPrice: item.unitPrice,
+            discountAmount: 0,
+            taxAmount: 0,
+            shippingAmount: 0,
+            lineTotal: item.unitPrice.mul(item.quantity),
+            totalPrice: item.unitPrice.mul(item.quantity),
+          },
+          tx
+        );
+      }
+
+      await this.repository.createPayment(
+        {
+          order: { connect: { id: order.id } },
+          method: 'PENDING',
+          provider: null,
+          providerOrderId: null,
+          providerPaymentId: null,
+          providerSignature: null,
+          status: PaymentStatus.PENDING,
+          amount: total,
+          currency: 'INR',
+          failureReason: null,
+          idempotencyKey: null,
+        },
+        tx
+      );
+
+      await this.repository.createShipment(
+        {
+          order: { connect: { id: order.id } },
+          trackingNumber: null,
+          trackingUrl: null,
+          carrier: null,
+          shippingMethod: null,
+          awb: null,
+          shipmentStatus: ShipmentStatus.PENDING,
+          estimatedDeliveryDate: null,
+        },
+        tx
+      );
+
+      await this.repository.clearCartItems(cart.id, tx);
+
+      log.info({ orderId: order.id, orderNumber: order.orderNumber }, 'Guest order created');
+
+      const detail = await this.getOrderDetail(order.id, tx);
+      return { ...detail, guestAccessToken: rawGuestAccessToken };
+    });
+  }
+
+  /**
+   * Secure, unauthenticated order-confirmation lookup for guest checkout.
+   * Never trusts `orderNumber` alone (it is not secret) — the caller must
+   * also present the raw `guestAccessToken` handed back once by
+   * `createGuestOrder`, verified here against its bcrypt hash. An order with
+   * no `guestAccessTokenHash` at all (i.e. an authenticated customer's
+   * order) is always rejected, so this can never be used to enumerate or
+   * read another customer's order. Mismatches and "no such order" both
+   * throw the same `NotFoundError` so the response can't be used to confirm
+   * whether a given order number exists.
+   */
+  async getGuestOrder(orderNumber: string, token: string) {
+    const order = await this.repository.getOrderByOrderNumber(orderNumber);
+    if (!order || !order.guestAccessTokenHash) {
+      throw new NotFoundError('Order');
+    }
+
+    const tokenMatches = await bcrypt.compare(token, order.guestAccessTokenHash);
+    if (!tokenMatches) {
+      throw new NotFoundError('Order');
+    }
+
+    return this.shapeOrderDetail(order);
   }
 
   async listCustomerOrders(user: AuthenticatedUser, query: OrderQueryInput) {
@@ -480,8 +676,8 @@ export class OrderService {
     });
   }
 
-  private async getOrderDetail(orderId: string) {
-    const order = await this.repository.getAdminOrderById(orderId);
+  private async getOrderDetail(orderId: string, tx?: Prisma.TransactionClient) {
+    const order = await this.repository.getAdminOrderById(orderId, tx);
     if (!order) {
       throw new NotFoundError('Order');
     }
@@ -525,9 +721,14 @@ export class OrderService {
         lineTotal: normalizeDecimal(item.lineTotal),
         totalPrice: normalizeDecimal(item.totalPrice),
       })),
+      guestEmail: order.guestEmail ?? null,
+      guestPhone: order.guestPhone ?? null,
       addresses: {
-        shipping: order.shippingAddress,
-        billing: order.billingAddress,
+        // Authenticated orders resolve a saved `Address` row; guest orders
+        // have none (no `Customer` to own one) and fall back to the
+        // immutable snapshot captured at checkout — see `Order.shippingAddressSnapshot`.
+        shipping: order.shippingAddress ?? order.shippingAddressSnapshot ?? null,
+        billing: order.billingAddress ?? order.billingAddressSnapshot ?? null,
       },
       paymentSummary: order.payments?.[0]
         ? {

@@ -1,8 +1,8 @@
-import { ProductStatus, type Prisma } from "@prisma/client";
-import { prisma } from "@/lib/db/prisma";
-import { createLogger } from "@/lib/logger";
+import { ProductStatus, type Prisma } from '@prisma/client';
+import { prisma } from '@/lib/db/prisma';
+import { createLogger } from '@/lib/logger';
 
-const log = createLogger("repository:cart");
+const log = createLogger('repository:cart');
 
 const cartItemSelect = {
   id: true,
@@ -57,13 +57,13 @@ const cartItemSelect = {
             },
             orderBy: {
               category: {
-                name: "asc",
+                name: 'asc',
               },
             },
           },
           images: {
             where: { deletedAt: null },
-            orderBy: [{ isPrimary: "desc" }, { displayOrder: "asc" }, { createdAt: "asc" }],
+            orderBy: [{ isPrimary: 'desc' }, { displayOrder: 'asc' }, { createdAt: 'asc' }],
             select: {
               id: true,
               url: true,
@@ -77,7 +77,7 @@ const cartItemSelect = {
       },
       images: {
         where: { deletedAt: null },
-        orderBy: [{ isPrimary: "desc" }, { displayOrder: "asc" }, { createdAt: "asc" }],
+        orderBy: [{ isPrimary: 'desc' }, { displayOrder: 'asc' }, { createdAt: 'asc' }],
         select: {
           id: true,
           url: true,
@@ -96,6 +96,7 @@ type CartItemRecord = Prisma.CartItemGetPayload<{ select: typeof cartItemSelect 
 const cartSelect = {
   id: true,
   customerId: true,
+  guestToken: true,
   discountId: true,
   discount: {
     select: {
@@ -149,12 +150,43 @@ export class CartRepository {
     });
   }
 
-  async findCartItems(customerId: string) {
-    log.debug({ customerId }, "findCartItems");
+  /**
+   * Find-or-create a guest cart keyed by the opaque `guestToken` (see
+   * `lib/guest/guest-cart-token.ts`). Every guest cart has `customerId:
+   * null`, so — unlike `ensureCart` — this must never be looked up by
+   * `customerId`; `guestToken` is the only safe key.
+   */
+  async ensureGuestCart(guestToken: string): Promise<CartRecord> {
+    const existing = await prisma.cart.findFirst({
+      where: { guestToken, deletedAt: null },
+      select: cartSelect,
+    });
+
+    if (existing) {
+      return existing;
+    }
+
+    return prisma.cart.create({
+      data: {
+        guestToken,
+        expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+      },
+      select: cartSelect,
+    });
+  }
+
+  /**
+   * Cart items scoped strictly by `cartId` — safe for both customer and
+   * guest carts. (A `customerId`-keyed lookup would be unsafe for guest
+   * carts: every guest cart shares `customerId: null`, so filtering on it
+   * would match every guest's items at once.)
+   */
+  async findCartItemsByCartId(cartId: string) {
+    log.debug({ cartId }, 'findCartItemsByCartId');
 
     return prisma.cartItem.findMany({
-      where: { cart: { customerId } },
-      orderBy: [{ createdAt: "desc" }, { updatedAt: "desc" }],
+      where: { cartId },
+      orderBy: [{ createdAt: 'desc' }, { updatedAt: 'desc' }],
       select: cartItemSelect,
     });
   }
@@ -212,13 +244,13 @@ export class CartRepository {
               },
               orderBy: {
                 category: {
-                  name: "asc",
+                  name: 'asc',
                 },
               },
             },
             images: {
               where: { deletedAt: null },
-              orderBy: [{ isPrimary: "desc" }, { displayOrder: "asc" }, { createdAt: "asc" }],
+              orderBy: [{ isPrimary: 'desc' }, { displayOrder: 'asc' }, { createdAt: 'asc' }],
               select: {
                 id: true,
                 url: true,
@@ -232,7 +264,7 @@ export class CartRepository {
         },
         images: {
           where: { deletedAt: null },
-          orderBy: [{ isPrimary: "desc" }, { displayOrder: "asc" }, { createdAt: "asc" }],
+          orderBy: [{ isPrimary: 'desc' }, { displayOrder: 'asc' }, { createdAt: 'asc' }],
           select: {
             id: true,
             url: true,
@@ -266,7 +298,12 @@ export class CartRepository {
     });
   }
 
-  async createCartItem(cartId: string, variantId: string, quantity: number, unitPrice: Prisma.Decimal): Promise<CartItemRecord> {
+  async createCartItem(
+    cartId: string,
+    variantId: string,
+    quantity: number,
+    unitPrice: Prisma.Decimal
+  ): Promise<CartItemRecord> {
     return prisma.cartItem.create({
       data: {
         cartId,
@@ -278,7 +315,12 @@ export class CartRepository {
     });
   }
 
-  async updateCartItem(cartId: string, itemId: string, quantity: number, unitPrice: Prisma.Decimal): Promise<CartItemRecord> {
+  async updateCartItem(
+    cartId: string,
+    itemId: string,
+    quantity: number,
+    unitPrice: Prisma.Decimal
+  ): Promise<CartItemRecord> {
     return prisma.cartItem.update({
       where: {
         id: itemId,
@@ -317,7 +359,7 @@ export class CartRepository {
       where: {
         code: {
           equals: code,
-          mode: "insensitive",
+          mode: 'insensitive',
         },
         deletedAt: null,
       },

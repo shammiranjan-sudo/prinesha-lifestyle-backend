@@ -1,12 +1,13 @@
-import { ConflictError, NotFoundError } from "@/lib/errors";
-import { CartRepository } from "@/repositories/cart.repository";
-import type { AuthenticatedUser } from "@/types";
-import type { CartCouponApplyInput } from "@/validators/cart-pricing.validators";
-import type { Prisma } from "@prisma/client";
+import { ConflictError, NotFoundError } from '@/lib/errors';
+import { CartRepository } from '@/repositories/cart.repository';
+import type { AuthenticatedUser } from '@/types';
+import type { CartCouponApplyInput } from '@/validators/cart-pricing.validators';
+import type { Prisma } from '@prisma/client';
 
-type CartItemRecord = Awaited<ReturnType<CartRepository["findCartItems"]>>[number];
+type CartItemRecord = Awaited<ReturnType<CartRepository['findCartItemsByCartId']>>[number];
+type CartRecord = Awaited<ReturnType<CartRepository['ensureCart']>>;
 
-type CouponRecord = NonNullable<Awaited<ReturnType<CartRepository["findCouponByCode"]>>>;
+type CouponRecord = NonNullable<Awaited<ReturnType<CartRepository['findCouponByCode']>>>;
 
 type PricingSnapshot = {
   subtotal: number;
@@ -34,39 +35,72 @@ function roundCurrency(value: number) {
   return Math.round(value * 100) / 100;
 }
 
+/**
+ * Cart pricing/coupon operations for both authenticated customers and
+ * guests — same shared-core pattern as `CartService`: public methods only
+ * differ in how they resolve the cart, then delegate to private methods
+ * that operate purely on an already-resolved `CartRecord`.
+ */
 export class CartPricingService {
   private readonly repository = new CartRepository();
 
   async getSummary(user: AuthenticatedUser): Promise<CartPricingResponse> {
-    const customer = await this.repository.ensureCustomerForUser(user.id, user.email);
-    const cart = await this.repository.ensureCart(customer.id);
-    if (!cart.customerId) {
-      throw new NotFoundError("Cart");
-    }
-
-    const items = await this.repository.findCartItems(cart.customerId);
-    const subtotal = this.calculateSubtotal(items);
-    const { coupon, summary } = await this.resolveCoupon(cart.id, cart.customerId, items, subtotal);
-
-    return {
-      coupon,
-      summary,
-    };
+    const cart = await this.resolveCustomerCart(user);
+    return this.buildSummary(cart);
   }
 
-  async applyCoupon(user: AuthenticatedUser, input: CartCouponApplyInput): Promise<CartPricingResponse> {
-    const customer = await this.repository.ensureCustomerForUser(user.id, user.email);
-    const cart = await this.repository.ensureCart(customer.id);
-    if (!cart.customerId) {
-      throw new NotFoundError("Cart");
-    }
+  async getGuestSummary(guestToken: string): Promise<CartPricingResponse> {
+    const cart = await this.repository.ensureGuestCart(guestToken);
+    return this.buildSummary(cart);
+  }
 
-    const items = await this.repository.findCartItems(cart.customerId);
+  async applyCoupon(
+    user: AuthenticatedUser,
+    input: CartCouponApplyInput
+  ): Promise<CartPricingResponse> {
+    const cart = await this.resolveCustomerCart(user);
+    return this.applyCouponToCart(cart, input);
+  }
+
+  async applyGuestCoupon(
+    guestToken: string,
+    input: CartCouponApplyInput
+  ): Promise<CartPricingResponse> {
+    const cart = await this.repository.ensureGuestCart(guestToken);
+    return this.applyCouponToCart(cart, input);
+  }
+
+  async removeCoupon(user: AuthenticatedUser): Promise<CartPricingResponse> {
+    const cart = await this.resolveCustomerCart(user);
+    return this.removeCouponFromCart(cart);
+  }
+
+  async removeGuestCoupon(guestToken: string): Promise<CartPricingResponse> {
+    const cart = await this.repository.ensureGuestCart(guestToken);
+    return this.removeCouponFromCart(cart);
+  }
+
+  private async resolveCustomerCart(user: AuthenticatedUser): Promise<CartRecord> {
+    const customer = await this.repository.ensureCustomerForUser(user.id, user.email);
+    return this.repository.ensureCart(customer.id);
+  }
+
+  private async buildSummary(cart: CartRecord): Promise<CartPricingResponse> {
+    const items = await this.repository.findCartItemsByCartId(cart.id);
+    const subtotal = this.calculateSubtotal(items);
+    return this.resolveCoupon(cart, items, subtotal);
+  }
+
+  private async applyCouponToCart(
+    cart: CartRecord,
+    input: CartCouponApplyInput
+  ): Promise<CartPricingResponse> {
+    const items = await this.repository.findCartItemsByCartId(cart.id);
     const subtotal = this.calculateSubtotal(items);
 
     const coupon = await this.repository.findCouponByCode(input.code);
     if (!coupon) {
-      throw new NotFoundError("Coupon");
+      throw new NotFoundError('Coupon');
     }
 
     this.validateCoupon(coupon, subtotal);
@@ -78,14 +112,8 @@ export class CartPricingService {
     };
   }
 
-  async removeCoupon(user: AuthenticatedUser): Promise<CartPricingResponse> {
-    const customer = await this.repository.ensureCustomerForUser(user.id, user.email);
-    const cart = await this.repository.ensureCart(customer.id);
-    if (!cart.customerId) {
-      throw new NotFoundError("Cart");
-    }
-
-    const items = await this.repository.findCartItems(cart.customerId);
+  private async removeCouponFromCart(cart: CartRecord): Promise<CartPricingResponse> {
+    const items = await this.repository.findCartItemsByCartId(cart.id);
     await this.repository.setCartCoupon(cart.id, null);
 
     return {
@@ -94,8 +122,11 @@ export class CartPricingService {
     };
   }
 
-  private async resolveCoupon(cartId: string, customerId: string, items: CartItemRecord[], subtotal: number) {
-    const cart = await this.repository.ensureCart(customerId);
+  private async resolveCoupon(
+    cart: CartRecord,
+    items: CartItemRecord[],
+    subtotal: number
+  ): Promise<CartPricingResponse> {
     const persistedCoupon = cart.discount;
 
     if (!persistedCoupon) {
@@ -107,7 +138,7 @@ export class CartPricingService {
 
     const validCoupon = this.isCouponValid(persistedCoupon, subtotal);
     if (!validCoupon) {
-      await this.repository.setCartCoupon(cartId, null);
+      await this.repository.setCartCoupon(cart.id, null);
       return {
         coupon: null,
         summary: this.buildPricingSnapshot(items, null),
@@ -121,7 +152,9 @@ export class CartPricingService {
   }
 
   private calculateSubtotal(items: CartItemRecord[]) {
-    return roundCurrency(items.reduce((sum, item) => sum + Number(item.variant.price) * item.quantity, 0));
+    return roundCurrency(
+      items.reduce((sum, item) => sum + Number(item.variant.price) * item.quantity, 0)
+    );
   }
 
   private calculateGST(items: CartItemRecord[]) {
@@ -140,7 +173,7 @@ export class CartPricingService {
         }
 
         return sum + itemTotal * (gstRate / 100);
-      }, 0),
+      }, 0)
     );
   }
 
@@ -154,7 +187,10 @@ export class CartPricingService {
     return 49.99;
   }
 
-  private buildPricingSnapshot(items: CartItemRecord[], coupon: CouponRecord | null): PricingSnapshot {
+  private buildPricingSnapshot(
+    items: CartItemRecord[],
+    coupon: CouponRecord | null
+  ): PricingSnapshot {
     const subtotal = this.calculateSubtotal(items);
     const discountTotal = this.calculateDiscount(subtotal, coupon);
     const taxTotal = this.calculateGST(items);
@@ -175,7 +211,7 @@ export class CartPricingService {
       return 0;
     }
 
-    if (coupon.type === "PERCENTAGE") {
+    if (coupon.type === 'PERCENTAGE') {
       const percentage = coupon.percentage ?? 0;
       return roundCurrency(subtotal * (percentage / 100));
     }
@@ -186,19 +222,19 @@ export class CartPricingService {
   private validateCoupon(coupon: CouponRecord, subtotal: number) {
     const now = new Date();
     if (!coupon.active) {
-      throw new ConflictError("Coupon is not active");
+      throw new ConflictError('Coupon is not active');
     }
 
     if (coupon.startsAt > now) {
-      throw new ConflictError("Coupon is not active yet");
+      throw new ConflictError('Coupon is not active yet');
     }
 
     if (coupon.endsAt < now) {
-      throw new ConflictError("Coupon has expired");
+      throw new ConflictError('Coupon has expired');
     }
 
     if (subtotal < 0) {
-      throw new ConflictError("Coupon minimum order value not met");
+      throw new ConflictError('Coupon minimum order value not met');
     }
   }
 

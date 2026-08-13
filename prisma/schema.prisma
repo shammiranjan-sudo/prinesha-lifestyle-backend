@@ -100,6 +100,7 @@ enum OrderStatusActorType {
   SYSTEM
   ADMIN
   CUSTOMER
+  GUEST
   WEBHOOK
 }
 
@@ -442,10 +443,21 @@ model InventoryTransaction {
   @@index([type])
 }
 
+/// A cart belongs to exactly one of a `Customer` (authenticated shopper) or
+/// a `guestToken` (unauthenticated shopper) — enforced at the application
+/// layer (`CartRepository.ensureCart` / `ensureGuestCart`), not by a DB
+/// constraint, consistent with how this codebase already enforces
+/// soft-delete and other invariants outside the schema. `customerId` stays
+/// unique-when-present (Postgres treats multiple NULLs as distinct, so many
+/// guest carts coexisting with `customerId: null` is valid); `guestToken` is
+/// a cryptographically random, unguessable opaque identifier — never a
+/// predictable value like a customer id — delivered to the browser only via
+/// an httpOnly cookie (see `lib/guest/guest-cart-token.ts`).
 model Cart {
   id         String     @id @default(uuid()) @db.Uuid
-  customer   Customer   @relation(fields: [customerId], references: [id])
-  customerId String     @db.Uuid
+  customer   Customer?  @relation(fields: [customerId], references: [id])
+  customerId String?    @db.Uuid
+  guestToken String?    @unique
   discount   Discount?  @relation(fields: [discountId], references: [id])
   discountId String?    @db.Uuid
   expiresAt  DateTime?
@@ -458,6 +470,7 @@ model Cart {
   @@index([customerId])
   @@index([discountId])
   @@index([deletedAt])
+  @@index([expiresAt])
 }
 
 model CartItem {
@@ -537,43 +550,62 @@ model RecentlyViewed {
 }
 
 model Order {
-  id                    String                 @id @default(uuid()) @db.Uuid
-  orderNumber           String                 @unique
-  idempotencyKey        String?                @unique
-  customer              Customer?              @relation(fields: [customerId], references: [id])
-  customerId            String?                @db.Uuid
-  shippingAddress       Address?               @relation("ShippingAddress", fields: [shippingAddressId], references: [id])
-  shippingAddressId     String?                @db.Uuid
-  billingAddress        Address?               @relation("BillingAddress", fields: [billingAddressId], references: [id])
-  billingAddressId      String?                @db.Uuid
-  status                OrderStatus            @default(PENDING)
-  paymentStatus         PaymentStatus          @default(PENDING)
-  currency              String                 @default("INR")
-  subtotal              Decimal                @db.Decimal(10, 2)
-  tax                   Decimal                @db.Decimal(10, 2)
-  shippingFee           Decimal                @db.Decimal(10, 2)
-  discountAmount        Decimal                @default(0.00) @db.Decimal(10, 2)
-  total                 Decimal                @db.Decimal(10, 2)
-  couponCode            String?
-  shippingMethod        String?
-  estimatedDeliveryDate DateTime?
-  confirmedAt           DateTime?
-  paidAt                DateTime?
-  cancelledAt           DateTime?
-  shippedAt             DateTime?
-  deliveredAt           DateTime?
-  refundedAt            DateTime?
-  discount              Discount?              @relation(fields: [discountId], references: [id])
-  discountId            String?                @db.Uuid
-  items                 OrderItem[]
-  payments              Payment[]
-  shipments             Shipment[]
-  statusHistory         OrderStatusHistory[]
-  inventoryTransactions InventoryTransaction[]
-  webhookEvents         PaymentWebhookEvent[]
-  deletedAt             DateTime?
-  createdAt             DateTime               @default(now())
-  updatedAt             DateTime               @updatedAt
+  id                      String                 @id @default(uuid()) @db.Uuid
+  orderNumber             String                 @unique
+  idempotencyKey          String?                @unique
+  customer                Customer?              @relation(fields: [customerId], references: [id])
+  customerId              String?                @db.Uuid
+  /// Guest checkout only (`customerId: null`). Contact details captured at
+  /// checkout time — never sourced from `Customer`, since no `Customer`
+  /// record exists for a guest order. Not authentication material.
+  guestEmail              String?
+  guestPhone              String?
+  /// bcrypt hash of the one-time guest order-access secret returned (and
+  /// only ever returned) in the checkout response. Proves ownership of a
+  /// guest order for later payment/confirmation lookups without requiring
+  /// login — see `PaymentService`'s guest owner-resolution path. Raw token
+  /// is never persisted; `null` for authenticated-customer orders.
+  guestAccessTokenHash    String?
+  shippingAddress         Address?               @relation("ShippingAddress", fields: [shippingAddressId], references: [id])
+  shippingAddressId       String?                @db.Uuid
+  billingAddress          Address?               @relation("BillingAddress", fields: [billingAddressId], references: [id])
+  billingAddressId        String?                @db.Uuid
+  /// Immutable snapshot of the address used at checkout, captured
+  /// independently of the `Address` FKs above. Authenticated checkout still
+  /// resolves/links a saved `Address` row (unchanged behavior); guest
+  /// checkout has no `Address` row to link at all (no `Customer` to own
+  /// one), so this snapshot is the only record of where the order shipped.
+  /// Populated for guest orders only; `null` for authenticated orders today.
+  shippingAddressSnapshot Json?
+  billingAddressSnapshot  Json?
+  status                  OrderStatus            @default(PENDING)
+  paymentStatus           PaymentStatus          @default(PENDING)
+  currency                String                 @default("INR")
+  subtotal                Decimal                @db.Decimal(10, 2)
+  tax                     Decimal                @db.Decimal(10, 2)
+  shippingFee             Decimal                @db.Decimal(10, 2)
+  discountAmount          Decimal                @default(0.00) @db.Decimal(10, 2)
+  total                   Decimal                @db.Decimal(10, 2)
+  couponCode              String?
+  shippingMethod          String?
+  estimatedDeliveryDate   DateTime?
+  confirmedAt             DateTime?
+  paidAt                  DateTime?
+  cancelledAt             DateTime?
+  shippedAt               DateTime?
+  deliveredAt             DateTime?
+  refundedAt              DateTime?
+  discount                Discount?              @relation(fields: [discountId], references: [id])
+  discountId              String?                @db.Uuid
+  items                   OrderItem[]
+  payments                Payment[]
+  shipments               Shipment[]
+  statusHistory           OrderStatusHistory[]
+  inventoryTransactions   InventoryTransaction[]
+  webhookEvents           PaymentWebhookEvent[]
+  deletedAt               DateTime?
+  createdAt               DateTime               @default(now())
+  updatedAt               DateTime               @updatedAt
 
   @@index([customerId])
   @@index([customerId, createdAt])
@@ -581,6 +613,7 @@ model Order {
   @@index([status])
   @@index([status, createdAt])
   @@index([deletedAt])
+  @@index([guestEmail])
 }
 
 /// Append-only audit trail of every order-status transition. Written in the

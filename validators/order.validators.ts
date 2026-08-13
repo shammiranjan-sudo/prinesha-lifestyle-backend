@@ -1,20 +1,19 @@
-import { z } from "zod";
-import { paginationQuerySchema, uuidSchema } from "@/validators/common.validators";
+import { z } from 'zod';
+import { paginationQuerySchema, uuidSchema } from '@/validators/common.validators';
 
 const orderStatusValues = [
-  "PENDING",
-  "PROCESSING",
-  "CONFIRMED",
-  "PAID",
-  "PACKED",
-  "SHIPPED",
-  "DELIVERED",
-  "COMPLETED",
-  "CANCELED",
-  "CANCELLED",
-  "FAILED",
-  "REFUNDED",
-  "RETURNED",
+  'PENDING',
+  'PROCESSING',
+  'CONFIRMED',
+  'PAID',
+  'PACKED',
+  'SHIPPED',
+  'DELIVERED',
+  'COMPLETED',
+  'CANCELLED',
+  'FAILED',
+  'REFUNDED',
+  'RETURNED',
 ] as const;
 
 export const orderCreateSchema = z.object({

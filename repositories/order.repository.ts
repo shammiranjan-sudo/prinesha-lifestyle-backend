@@ -23,6 +23,58 @@ export interface OrderStatusActor {
 
 const SYSTEM_ACTOR: OrderStatusActor = { actorType: OrderStatusActorType.SYSTEM };
 
+/** Shared by `findCartWithItems` (customer) and `findGuestCartWithItems`
+ * (guest) so checkout pricing/inventory logic sees an identical shape
+ * regardless of who owns the cart. */
+const cartWithItemsSelect = {
+  id: true,
+  customerId: true,
+  guestToken: true,
+  discountId: true,
+  discount: {
+    select: {
+      id: true,
+      code: true,
+      type: true,
+      amount: true,
+      percentage: true,
+      active: true,
+      startsAt: true,
+      endsAt: true,
+    },
+  },
+  items: {
+    orderBy: [{ createdAt: 'desc' as const }],
+    select: {
+      id: true,
+      quantity: true,
+      unitPrice: true,
+      variant: {
+        select: {
+          id: true,
+          name: true,
+          sku: true,
+          price: true,
+          inventory: {
+            select: {
+              quantity: true,
+            },
+          },
+          product: {
+            select: {
+              id: true,
+              name: true,
+              slug: true,
+              gstRate: true,
+              taxInclusive: true,
+            },
+          },
+        },
+      },
+    },
+  },
+} satisfies Prisma.CartSelect;
+
 export class OrderRepository {
   async runInTransaction<T>(callback: (client: Prisma.TransactionClient) => Promise<T>) {
     return prisma.$transaction(callback);
@@ -44,53 +96,18 @@ export class OrderRepository {
     const db = getClient(client);
     return db.cart.findFirst({
       where: { customerId, deletedAt: null },
-      select: {
-        id: true,
-        customerId: true,
-        discountId: true,
-        discount: {
-          select: {
-            id: true,
-            code: true,
-            type: true,
-            amount: true,
-            percentage: true,
-            active: true,
-            startsAt: true,
-            endsAt: true,
-          },
-        },
-        items: {
-          orderBy: [{ createdAt: 'desc' }],
-          select: {
-            id: true,
-            quantity: true,
-            unitPrice: true,
-            variant: {
-              select: {
-                id: true,
-                name: true,
-                sku: true,
-                price: true,
-                inventory: {
-                  select: {
-                    quantity: true,
-                  },
-                },
-                product: {
-                  select: {
-                    id: true,
-                    name: true,
-                    slug: true,
-                    gstRate: true,
-                    taxInclusive: true,
-                  },
-                },
-              },
-            },
-          },
-        },
-      },
+      select: cartWithItemsSelect,
+    });
+  }
+
+  /** Guest equivalent of `findCartWithItems`, keyed by the opaque
+   * `guestToken` instead of `customerId` (every guest cart has `customerId:
+   * null`, so it must never be looked up that way). */
+  async findGuestCartWithItems(guestToken: string, client?: DbClient) {
+    const db = getClient(client);
+    return db.cart.findFirst({
+      where: { guestToken, deletedAt: null },
+      select: cartWithItemsSelect,
     });
   }
 
@@ -301,13 +318,45 @@ export class OrderRepository {
     return { items, total };
   }
 
-  async getAdminOrderById(orderId: string) {
-    return prisma.order.findFirst({
+  /**
+   * `client` matters here specifically: `createOrder`/`createGuestOrder`
+   * both call this (via `OrderService.getOrderDetail`) as the last step
+   * *inside* their own `runInTransaction` callback, to return the
+   * just-created order. Fetching through the bare `prisma` client at that
+   * point would run on a separate connection and, under Postgres's default
+   * READ COMMITTED isolation, would not see the still-uncommitted insert —
+   * it must reuse the same `tx` the insert happened on.
+   */
+  async getAdminOrderById(orderId: string, client?: DbClient) {
+    const db = getClient(client);
+    return db.order.findFirst({
       where: { id: orderId, deletedAt: null },
       include: {
         customer: {
           select: { id: true, email: true, fullName: true },
         },
+        shippingAddress: true,
+        billingAddress: true,
+        items: true,
+        payments: true,
+        shipments: true,
+        discount: true,
+      },
+    });
+  }
+
+  /**
+   * Looks up an order by its public `orderNumber` with no ownership filter
+   * at all — safe only because the caller (`OrderService.getGuestOrder`)
+   * additionally requires the order to have a `guestAccessTokenHash` and
+   * verifies it via `bcrypt.compare` before ever shaping a response. Without
+   * that check this method would let anyone fetch any order by guessing its
+   * (not-secret) order number, so it must never be exposed without it.
+   */
+  async getOrderByOrderNumber(orderNumber: string) {
+    return prisma.order.findFirst({
+      where: { orderNumber, deletedAt: null },
+      include: {
         shippingAddress: true,
         billingAddress: true,
         items: true,

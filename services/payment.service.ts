@@ -1,7 +1,8 @@
 import Razorpay from 'razorpay';
+import bcrypt from 'bcryptjs';
 import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from '@/lib/errors';
 import { ROLES } from '@/constants';
-import { PaymentRepository } from '@/repositories/payment.repository';
+import { PaymentRepository, type OrderStatusActor } from '@/repositories/payment.repository';
 import { createLogger } from '@/lib/logger';
 import { appConfig } from '@/config/app.config';
 import { razorpayWebhookEnvelopeSchema } from '@/validators/webhook.validators';
@@ -17,6 +18,16 @@ import {
   WebhookProcessingStatus,
 } from '@prisma/client';
 import type { Prisma } from '@prisma/client';
+
+/**
+ * Who is asking to act on an order's payment. Authenticated and guest
+ * checkout share this exact same payment architecture (Razorpay order
+ * creation, client-side verification, and webhook reconciliation are all
+ * one code path) — only *how ownership of the order is proven* differs:
+ * a session for a customer, a per-order secret token for a guest.
+ */
+export type OrderOwner =
+  { type: 'customer'; user: AuthenticatedUser } | { type: 'guest'; guestAccessToken: string };
 
 const log = createLogger('service:payment');
 
@@ -131,18 +142,76 @@ export class PaymentService {
     );
   }
 
-  async createRazorpayOrder(user: AuthenticatedUser, input: CreateRazorpayOrderInput) {
-    this.assertCustomer(user);
+  /**
+   * Resolves `orderId` to an order the caller is actually entitled to act
+   * on, for either owner type. This is the *only* place ownership is
+   * decided for `createRazorpayOrder`/`verifyPayment` — both proceed
+   * identically once it returns, which is what "authenticated and guest
+   * orders use the same payment architecture" means in practice here.
+   *
+   * Customer path: unchanged from before — session role check, then a
+   * `findOrderForCustomer` query that enforces ownership in the `WHERE`
+   * clause itself.
+   *
+   * Guest path: fetches the order with no ownership filter at the query
+   * level (guests have no session to filter by), then requires
+   * `guestAccessTokenHash` to be set (rejecting authenticated customers'
+   * orders outright) and verifies the caller's token against it with
+   * `bcrypt.compare`. A wrong token and a nonexistent order both surface as
+   * the same 404, so this can never be used to enumerate orders or probe
+   * whether a given id belongs to a guest checkout.
+   */
+  private async resolveOwnedOrder(
+    owner: OrderOwner,
+    orderId: string
+  ): Promise<{
+    order: {
+      id: string;
+      customerId: string | null;
+      status: OrderStatus;
+      paymentStatus: PaymentStatus;
+      total: Prisma.Decimal;
+      currency: string;
+    };
+    actor: OrderStatusActor;
+  }> {
+    if (owner.type === 'customer') {
+      this.assertCustomer(owner.user);
 
-    const customer = await this.repository.findCustomerByUserId(user.id);
-    if (!customer) {
-      throw new NotFoundError('Customer');
+      const customer = await this.repository.findCustomerByUserId(owner.user.id);
+      if (!customer) {
+        throw new NotFoundError('Customer');
+      }
+
+      const order = await this.repository.findOrderForCustomer(customer.id, orderId);
+      if (!order) {
+        throw new NotFoundError('Order');
+      }
+
+      return {
+        order,
+        actor: { actorType: OrderStatusActorType.CUSTOMER, actorId: owner.user.id },
+      };
     }
 
-    const order = await this.repository.findOrderForCustomer(customer.id, input.orderId);
-    if (!order) {
+    const order = await this.repository.findOrderById(orderId);
+    if (!order || !order.guestAccessTokenHash) {
       throw new NotFoundError('Order');
     }
+
+    const tokenMatches = await bcrypt.compare(owner.guestAccessToken, order.guestAccessTokenHash);
+    if (!tokenMatches) {
+      throw new NotFoundError('Order');
+    }
+
+    return {
+      order,
+      actor: { actorType: OrderStatusActorType.GUEST },
+    };
+  }
+
+  async createRazorpayOrder(owner: OrderOwner, input: CreateRazorpayOrderInput) {
+    const { order, actor } = await this.resolveOwnedOrder(owner, input.orderId);
 
     if (order.status !== OrderStatus.PENDING) {
       throw new ConflictError('Order is not in a payable state');
@@ -195,11 +264,7 @@ export class PaymentService {
         order.id,
         OrderStatus.PENDING,
         PaymentStatus.AUTHORIZED,
-        {
-          actorType: OrderStatusActorType.CUSTOMER,
-          actorId: user.id,
-          reason: 'Razorpay order created',
-        },
+        { ...actor, reason: 'Razorpay order created' },
         tx
       );
       return nextPayment;
@@ -214,18 +279,8 @@ export class PaymentService {
     };
   }
 
-  async verifyPayment(user: AuthenticatedUser, input: VerifyRazorpayPaymentInput) {
-    this.assertCustomer(user);
-
-    const customer = await this.repository.findCustomerByUserId(user.id);
-    if (!customer) {
-      throw new NotFoundError('Customer');
-    }
-
-    const order = await this.repository.findOrderForCustomer(customer.id, input.orderId);
-    if (!order) {
-      throw new NotFoundError('Order');
-    }
+  async verifyPayment(owner: OrderOwner, input: VerifyRazorpayPaymentInput) {
+    const { order, actor } = await this.resolveOwnedOrder(owner, input.orderId);
 
     const payment = await this.repository.findPaymentByOrderId(order.id);
     if (!payment) {
@@ -273,11 +328,7 @@ export class PaymentService {
           order.id,
           OrderStatus.FAILED,
           PaymentStatus.FAILED,
-          {
-            actorType: OrderStatusActorType.CUSTOMER,
-            actorId: user.id,
-            reason: 'Client-side signature verification failed',
-          },
+          { ...actor, reason: 'Client-side signature verification failed' },
           tx
         );
       });
@@ -305,11 +356,7 @@ export class PaymentService {
         order.id,
         OrderStatus.PAID,
         PaymentStatus.COMPLETED,
-        {
-          actorType: OrderStatusActorType.CUSTOMER,
-          actorId: user.id,
-          reason: 'Client-side signature verified',
-        },
+        { ...actor, reason: 'Client-side signature verified' },
         tx
       );
     });
