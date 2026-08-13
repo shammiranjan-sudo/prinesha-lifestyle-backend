@@ -34,7 +34,6 @@ enum OrderStatus {
   SHIPPED
   DELIVERED
   COMPLETED
-  CANCELED
   CANCELLED
   FAILED
   REFUNDED
@@ -86,20 +85,63 @@ enum ShipmentStatus {
   FAILED
 }
 
+enum InventoryTransactionType {
+  PURCHASE
+  RESTOCK
+  RESERVATION
+  RELEASE
+  SALE
+  ADJUSTMENT
+  CANCELLATION
+  RETURN
+}
+
+enum OrderStatusActorType {
+  SYSTEM
+  ADMIN
+  CUSTOMER
+  WEBHOOK
+}
+
+enum WebhookProcessingStatus {
+  PENDING
+  PROCESSED
+  FAILED
+  IGNORED
+}
+
+enum FailedJobStatus {
+  PENDING
+  PROCESSING
+  FAILED
+  EXHAUSTED
+  COMPLETED
+}
+
+enum OutboxEventStatus {
+  PENDING
+  PROCESSING
+  PROCESSED
+  FAILED
+}
+
 model User {
-  id           String    @id @default(uuid()) @db.Uuid
-  email        String    @unique
-  name         String?
-  emailVerified DateTime?
-  role         UserRole  @default(CUSTOMER)
-  passwordHash String?
-  isActive     Boolean   @default(true)
-  deletedAt    DateTime?
-  createdAt    DateTime  @default(now())
-  updatedAt    DateTime  @updatedAt
-  accounts     Account[]
-  sessions     Session[]
-  customer     Customer?
+  id                    String                 @id @default(uuid()) @db.Uuid
+  email                 String                 @unique
+  name                  String?
+  emailVerified         DateTime?
+  role                  UserRole               @default(CUSTOMER)
+  passwordHash          String?
+  isActive              Boolean                @default(true)
+  deletedAt             DateTime?
+  createdAt             DateTime               @default(now())
+  updatedAt             DateTime               @updatedAt
+  accounts              Account[]
+  sessions              Session[]
+  customer              Customer?
+  loginSessions         LoginSession[]
+  refreshTokens         RefreshToken[]
+  inventoryTransactions InventoryTransaction[]
 
   @@index([email])
   @@index([role])
@@ -145,26 +187,70 @@ model VerificationToken {
   @@index([identifier])
 }
 
+/// Persistent, queryable server-side record of a login — separate from
+/// Auth.js's own `Session` model (unused for the JWT session strategy this
+/// app runs). Written best-effort on sign-in for audit/revocation purposes;
+/// does not participate in session validation, so it cannot break login.
+model LoginSession {
+  id           String    @id @default(uuid()) @db.Uuid
+  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId       String    @db.Uuid
+  sessionToken String    @unique
+  ipAddress    String?
+  userAgent    String?
+  createdAt    DateTime  @default(now())
+  lastSeenAt   DateTime  @default(now())
+  expiresAt    DateTime
+  revokedAt    DateTime?
+
+  @@index([userId])
+  @@index([userId, revokedAt])
+  @@index([expiresAt])
+}
+
+/// Schema-only foundation for a future refresh-token flow. Only a hash is
+/// ever stored — raw tokens must never be persisted. `family` groups tokens
+/// issued from the same original login so reuse-after-rotation can be
+/// detected once an issuance flow is built.
+model RefreshToken {
+  id         String    @id @default(uuid()) @db.Uuid
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId     String    @db.Uuid
+  tokenHash  String    @unique
+  family     String    @default(uuid()) @db.Uuid
+  expiresAt  DateTime
+  revokedAt  DateTime?
+  replacedBy String?   @db.Uuid
+  createdAt  DateTime  @default(now())
+
+  @@index([userId])
+  @@index([userId, revokedAt])
+  @@index([family])
+  @@index([expiresAt])
+}
+
 model Customer {
-  id        String     @id @default(uuid()) @db.Uuid
-  user      User       @relation(fields: [userId], references: [id], onDelete: Cascade)
-  userId    String     @unique @db.Uuid
-  email     String     @unique
-  fullName  String?
-  firstName String?
-  lastName  String?
-  phone     String?
-  dateOfBirth DateTime?
-  gender    Gender?
+  id              String           @id @default(uuid()) @db.Uuid
+  user            User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId          String           @unique @db.Uuid
+  email           String           @unique
+  fullName        String?
+  firstName       String?
+  lastName        String?
+  phone           String?
+  dateOfBirth     DateTime?
+  gender          Gender?
   profileImageUrl String?
-  deletedAt DateTime?
-  createdAt DateTime  @default(now())
-  updatedAt DateTime  @updatedAt
-  addresses Address[]
-  carts     Cart[]
-  orders    Order[]
-  reviews   Review[]
-  wishlist  Wishlist?
+  deletedAt       DateTime?
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+  addresses       Address[]
+  carts           Cart[]
+  orders          Order[]
+  reviews         Review[]
+  wishlist        Wishlist?
+  productViews    ProductView[]
+  recentlyViewed  RecentlyViewed[]
 
   @@index([userId])
   @@index([email])
@@ -172,27 +258,27 @@ model Customer {
 }
 
 model Address {
-  id             String      @id @default(uuid()) @db.Uuid
-  customer       Customer    @relation(fields: [customerId], references: [id])
-  customerId     String      @db.Uuid
-  type           AddressType
-  addressType    CustomerAddressType @default(HOME)
-  fullName       String
-  phone          String
-  line1          String
-  line2          String?
-  landmark       String?
-  city           String
-  state          String
-  postalCode     String
-  country        String
-  isDefaultShipping Boolean @default(false)
-  isDefaultBilling  Boolean @default(false)
-  deletedAt      DateTime?
-  createdAt      DateTime    @default(now())
-  updatedAt      DateTime    @updatedAt
-  shippingOrders Order[]     @relation("ShippingAddress")
-  billingOrders  Order[]     @relation("BillingAddress")
+  id                String              @id @default(uuid()) @db.Uuid
+  customer          Customer            @relation(fields: [customerId], references: [id])
+  customerId        String              @db.Uuid
+  type              AddressType
+  addressType       CustomerAddressType @default(HOME)
+  fullName          String
+  phone             String
+  line1             String
+  line2             String?
+  landmark          String?
+  city              String
+  state             String
+  postalCode        String
+  country           String
+  isDefaultShipping Boolean             @default(false)
+  isDefaultBilling  Boolean             @default(false)
+  deletedAt         DateTime?
+  createdAt         DateTime            @default(now())
+  updatedAt         DateTime            @updatedAt
+  shippingOrders    Order[]             @relation("ShippingAddress")
+  billingOrders     Order[]             @relation("BillingAddress")
 
   @@index([customerId])
   @@index([customerId, isDefaultShipping])
@@ -235,29 +321,31 @@ model Brand {
 }
 
 model Product {
-  id              String            @id @default(uuid()) @db.Uuid
-  name            String
-  slug            String            @unique
-  description     String?
-  status          ProductStatus     @default(DRAFT)
-  defaultPrice    Decimal           @db.Decimal(10, 2)
-  brand           Brand             @relation(fields: [brandId], references: [id])
-  brandId         String            @db.Uuid
-  gstRate         Decimal?          @db.Decimal(5, 2)
-  hsnCode         String?
-  taxInclusive    Boolean           @default(false)
-  metaTitle       String?
-  metaDescription String?
-  canonicalUrl    String?
-  ogImage         String?
-  deletedAt       DateTime?
-  categories      ProductCategory[]
-  variants        ProductVariant[]
-  images          ProductImage[]
-  reviews         Review[]
-  wishlistItems   WishlistItem[]
-  createdAt       DateTime          @default(now())
-  updatedAt       DateTime          @updatedAt
+  id               String            @id @default(uuid()) @db.Uuid
+  name             String
+  slug             String            @unique
+  description      String?
+  status           ProductStatus     @default(DRAFT)
+  defaultPrice     Decimal           @db.Decimal(10, 2)
+  brand            Brand             @relation(fields: [brandId], references: [id])
+  brandId          String            @db.Uuid
+  gstRate          Decimal?          @db.Decimal(5, 2)
+  hsnCode          String?
+  taxInclusive     Boolean           @default(false)
+  metaTitle        String?
+  metaDescription  String?
+  canonicalUrl     String?
+  ogImage          String?
+  deletedAt        DateTime?
+  categories       ProductCategory[]
+  variants         ProductVariant[]
+  images           ProductImage[]
+  reviews          Review[]
+  wishlistItems    WishlistItem[]
+  views            ProductView[]
+  recentlyViewedBy RecentlyViewed[]
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
 
   @@index([status])
   @@index([deletedAt])
@@ -277,38 +365,39 @@ model ProductCategory {
 }
 
 model ProductVariant {
-  id             String          @id @default(uuid()) @db.Uuid
-  product        Product         @relation(fields: [productId], references: [id])
-  productId      String          @db.Uuid
-  name           String
-  sku            String          @unique
-  price          Decimal         @db.Decimal(10, 2)
-  weight         Float?
-  metadata       Json?
-  inventory      Inventory?
-  images         ProductImage[]
-  orderItems     OrderItem[]
-  cartItems      CartItem[]
-  reviews        Review[]
-  createdAt      DateTime        @default(now())
-  updatedAt      DateTime        @updatedAt
+  id                    String                 @id @default(uuid()) @db.Uuid
+  product               Product                @relation(fields: [productId], references: [id])
+  productId             String                 @db.Uuid
+  name                  String
+  sku                   String                 @unique
+  price                 Decimal                @db.Decimal(10, 2)
+  weight                Float?
+  metadata              Json?
+  inventory             Inventory?
+  images                ProductImage[]
+  orderItems            OrderItem[]
+  cartItems             CartItem[]
+  reviews               Review[]
+  inventoryTransactions InventoryTransaction[]
+  createdAt             DateTime               @default(now())
+  updatedAt             DateTime               @updatedAt
 
   @@index([productId])
 }
 
 model ProductImage {
-  id               String         @id @default(uuid()) @db.Uuid
-  product          Product        @relation(fields: [productId], references: [id])
-  productId        String         @db.Uuid
+  id               String          @id @default(uuid()) @db.Uuid
+  product          Product         @relation(fields: [productId], references: [id])
+  productId        String          @db.Uuid
   productVariant   ProductVariant? @relation(fields: [productVariantId], references: [id])
   productVariantId String?
   url              String
   altText          String?
-  isPrimary        Boolean        @default(false)
-  displayOrder     Int            @default(0)
+  isPrimary        Boolean         @default(false)
+  displayOrder     Int             @default(0)
   deletedAt        DateTime?
-  createdAt        DateTime       @default(now())
-  updatedAt        DateTime       @updatedAt
+  createdAt        DateTime        @default(now())
+  updatedAt        DateTime        @updatedAt
 
   @@index([productId])
   @@index([productVariantId])
@@ -326,6 +415,31 @@ model Inventory {
   updatedAt DateTime       @updatedAt
 
   @@index([variantId])
+}
+
+/// Append-only ledger of every stock movement against a variant. Written
+/// atomically alongside the `Inventory.quantity` mutation that causes it
+/// (same transaction) so `quantityAfter` always reflects the resulting
+/// on-hand quantity at that point in the ledger.
+model InventoryTransaction {
+  id            String                   @id @default(uuid()) @db.Uuid
+  variant       ProductVariant           @relation(fields: [variantId], references: [id])
+  variantId     String                   @db.Uuid
+  type          InventoryTransactionType
+  quantityDelta Int
+  quantityAfter Int
+  order         Order?                   @relation(fields: [orderId], references: [id])
+  orderId       String?                  @db.Uuid
+  user          User?                    @relation(fields: [userId], references: [id])
+  userId        String?                  @db.Uuid
+  reference     String?
+  note          String?
+  createdAt     DateTime                 @default(now())
+
+  @@index([variantId])
+  @@index([variantId, createdAt])
+  @@index([orderId])
+  @@index([type])
 }
 
 model Cart {
@@ -387,41 +501,79 @@ model WishlistItem {
   @@index([productId])
 }
 
+/// Raw product-view event log. `customerId` is intentionally nullable so
+/// anonymous browsing can be recorded (keyed by `sessionId`) without forcing
+/// a `Customer` record into existence for every page view.
+model ProductView {
+  id         String    @id @default(uuid()) @db.Uuid
+  product    Product   @relation(fields: [productId], references: [id])
+  productId  String    @db.Uuid
+  customer   Customer? @relation(fields: [customerId], references: [id])
+  customerId String?   @db.Uuid
+  sessionId  String?
+  ipHash     String?
+  userAgent  String?
+  createdAt  DateTime  @default(now())
+
+  @@index([productId])
+  @@index([productId, createdAt])
+  @@index([customerId])
+  @@index([sessionId])
+}
+
+/// Deduplicated "recently viewed" list per authenticated customer. The
+/// unique constraint prevents unbounded row growth from repeat views of the
+/// same product — callers should upsert and bump `viewedAt`.
+model RecentlyViewed {
+  id         String   @id @default(uuid()) @db.Uuid
+  customer   Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  customerId String   @db.Uuid
+  product    Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  productId  String   @db.Uuid
+  viewedAt   DateTime @default(now())
+
+  @@unique([customerId, productId])
+  @@index([customerId, viewedAt])
+}
+
 model Order {
-  id                    String      @id @default(uuid()) @db.Uuid
-  orderNumber           String      @unique
-  idempotencyKey        String?     @unique
-  customer              Customer?   @relation(fields: [customerId], references: [id])
-  customerId            String?     @db.Uuid
-  shippingAddress       Address?    @relation("ShippingAddress", fields: [shippingAddressId], references: [id])
-  shippingAddressId     String?     @db.Uuid
-  billingAddress        Address?    @relation("BillingAddress", fields: [billingAddressId], references: [id])
-  billingAddressId      String?     @db.Uuid
-  status                OrderStatus @default(PENDING)
-  paymentStatus         PaymentStatus @default(PENDING)
-  currency              String      @default("USD")
-  subtotal              Decimal     @db.Decimal(10, 2)
-  tax                   Decimal     @db.Decimal(10, 2)
-  shippingFee           Decimal     @db.Decimal(10, 2)
-  discountAmount        Decimal     @default(0.00) @db.Decimal(10, 2)
-  total                 Decimal     @db.Decimal(10, 2)
+  id                    String                 @id @default(uuid()) @db.Uuid
+  orderNumber           String                 @unique
+  idempotencyKey        String?                @unique
+  customer              Customer?              @relation(fields: [customerId], references: [id])
+  customerId            String?                @db.Uuid
+  shippingAddress       Address?               @relation("ShippingAddress", fields: [shippingAddressId], references: [id])
+  shippingAddressId     String?                @db.Uuid
+  billingAddress        Address?               @relation("BillingAddress", fields: [billingAddressId], references: [id])
+  billingAddressId      String?                @db.Uuid
+  status                OrderStatus            @default(PENDING)
+  paymentStatus         PaymentStatus          @default(PENDING)
+  currency              String                 @default("INR")
+  subtotal              Decimal                @db.Decimal(10, 2)
+  tax                   Decimal                @db.Decimal(10, 2)
+  shippingFee           Decimal                @db.Decimal(10, 2)
+  discountAmount        Decimal                @default(0.00) @db.Decimal(10, 2)
+  total                 Decimal                @db.Decimal(10, 2)
   couponCode            String?
   shippingMethod        String?
   estimatedDeliveryDate DateTime?
-  confirmedAt          DateTime?
+  confirmedAt           DateTime?
   paidAt                DateTime?
-  cancelledAt          DateTime?
-  shippedAt            DateTime?
-  deliveredAt          DateTime?
-  refundedAt           DateTime?
-  discount              Discount?   @relation(fields: [discountId], references: [id])
-  discountId            String?     @db.Uuid
+  cancelledAt           DateTime?
+  shippedAt             DateTime?
+  deliveredAt           DateTime?
+  refundedAt            DateTime?
+  discount              Discount?              @relation(fields: [discountId], references: [id])
+  discountId            String?                @db.Uuid
   items                 OrderItem[]
   payments              Payment[]
   shipments             Shipment[]
+  statusHistory         OrderStatusHistory[]
+  inventoryTransactions InventoryTransaction[]
+  webhookEvents         PaymentWebhookEvent[]
   deletedAt             DateTime?
-  createdAt             DateTime    @default(now())
-  updatedAt             DateTime    @updatedAt
+  createdAt             DateTime               @default(now())
+  updatedAt             DateTime               @updatedAt
 
   @@index([customerId])
   @@index([customerId, createdAt])
@@ -431,25 +583,45 @@ model Order {
   @@index([deletedAt])
 }
 
+/// Append-only audit trail of every order-status transition. Written in the
+/// same transaction as the `Order.status` mutation that causes it, so this
+/// table is always consistent with the order's current state.
+model OrderStatusHistory {
+  id             String               @id @default(uuid()) @db.Uuid
+  order          Order                @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  orderId        String               @db.Uuid
+  previousStatus OrderStatus?
+  newStatus      OrderStatus
+  actorType      OrderStatusActorType @default(SYSTEM)
+  actorId        String?              @db.Uuid
+  reason         String?
+  reference      String?
+  createdAt      DateTime             @default(now())
+
+  @@index([orderId])
+  @@index([orderId, createdAt])
+  @@index([newStatus])
+}
+
 model OrderItem {
-  id              String         @id @default(uuid()) @db.Uuid
-  order           Order          @relation(fields: [orderId], references: [id])
-  orderId         String         @db.Uuid
-  variant         ProductVariant @relation(fields: [variantId], references: [id])
-  variantId       String         @db.Uuid
-  productName     String         @default("")
-  sku             String         @default("")
-  variantName     String         @default("")
-  productImage    String?
-  quantity        Int
-  unitPrice       Decimal        @db.Decimal(10, 2)
-  discountAmount  Decimal        @default(0.00) @db.Decimal(10, 2)
-  taxAmount       Decimal        @default(0.00) @db.Decimal(10, 2)
-  shippingAmount  Decimal        @default(0.00) @db.Decimal(10, 2)
-  lineTotal       Decimal        @default(0.00) @db.Decimal(10, 2)
-  totalPrice      Decimal        @db.Decimal(10, 2)
-  createdAt       DateTime       @default(now())
-  updatedAt       DateTime       @updatedAt
+  id             String         @id @default(uuid()) @db.Uuid
+  order          Order          @relation(fields: [orderId], references: [id])
+  orderId        String         @db.Uuid
+  variant        ProductVariant @relation(fields: [variantId], references: [id])
+  variantId      String         @db.Uuid
+  productName    String         @default("")
+  sku            String         @default("")
+  variantName    String         @default("")
+  productImage   String?
+  quantity       Int
+  unitPrice      Decimal        @db.Decimal(10, 2)
+  discountAmount Decimal        @default(0.00) @db.Decimal(10, 2)
+  taxAmount      Decimal        @default(0.00) @db.Decimal(10, 2)
+  shippingAmount Decimal        @default(0.00) @db.Decimal(10, 2)
+  lineTotal      Decimal        @default(0.00) @db.Decimal(10, 2)
+  totalPrice     Decimal        @db.Decimal(10, 2)
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
 
   @@unique([orderId, variantId])
   @@index([orderId])
@@ -457,30 +629,66 @@ model OrderItem {
 }
 
 model Payment {
-  id                    String        @id @default(uuid()) @db.Uuid
-  order                 Order         @relation(fields: [orderId], references: [id])
-  orderId               String        @db.Uuid
+  id                    String                @id @default(uuid()) @db.Uuid
+  order                 Order                 @relation(fields: [orderId], references: [id])
+  orderId               String                @db.Uuid
   method                String
   provider              String?
   providerOrderId       String?
   providerPaymentId     String?
   providerSignature     String?
-  providerTransactionId String?       @unique
-  status                PaymentStatus @default(PENDING)
-  amount                Decimal       @db.Decimal(10, 2)
-  currency              String        @default("USD")
+  providerTransactionId String?               @unique
+  status                PaymentStatus         @default(PENDING)
+  amount                Decimal               @db.Decimal(10, 2)
+  currency              String                @default("INR")
   failureReason         String?
   idempotencyKey        String?
   paidAt                DateTime?
   failedAt              DateTime?
   refundedAt            DateTime?
-  createdAt             DateTime      @default(now())
-  updatedAt             DateTime      @updatedAt
+  webhookEvents         PaymentWebhookEvent[]
+  createdAt             DateTime              @default(now())
+  updatedAt             DateTime              @updatedAt
 
   @@index([orderId])
   @@index([orderId, status])
   @@index([status])
   @@index([status, createdAt])
+  @@index([providerOrderId])
+  @@index([providerPaymentId])
+}
+
+/// Persisted record of every inbound payment-provider webhook delivery,
+/// keyed uniquely on (provider, eventId) so redelivery (Razorpay retries on
+/// any non-2xx response) is a safe, cheap no-op rather than reprocessing.
+/// `payload` stores the parsed webhook body for audit — Razorpay payloads do
+/// not carry raw card/bank credentials, but the webhook secret itself is
+/// never written here or to any log line.
+model PaymentWebhookEvent {
+  id             String                  @id @default(uuid()) @db.Uuid
+  provider       String                  @default("razorpay")
+  eventId        String
+  eventType      String
+  signature      String?
+  signatureValid Boolean                 @default(false)
+  payload        Json
+  status         WebhookProcessingStatus @default(PENDING)
+  payment        Payment?                @relation(fields: [paymentId], references: [id])
+  paymentId      String?                 @db.Uuid
+  order          Order?                  @relation(fields: [orderId], references: [id])
+  orderId        String?                 @db.Uuid
+  attempts       Int                     @default(0)
+  failureReason  String?
+  processedAt    DateTime?
+  receivedAt     DateTime                @default(now())
+  createdAt      DateTime                @default(now())
+  updatedAt      DateTime                @updatedAt
+
+  @@unique([provider, eventId])
+  @@index([status])
+  @@index([paymentId])
+  @@index([orderId])
+  @@index([eventType])
 }
 
 model Shipment {
@@ -562,21 +770,21 @@ model BlogCategory {
 }
 
 model BlogTag {
-  id        String         @id @default(uuid()) @db.Uuid
+  id        String        @id @default(uuid()) @db.Uuid
   name      String
-  slug      String         @unique
+  slug      String        @unique
   posts     BlogPostTag[]
   deletedAt DateTime?
-  createdAt DateTime       @default(now())
-  updatedAt DateTime       @default(now())
+  createdAt DateTime      @default(now())
+  updatedAt DateTime      @default(now())
 
   @@index([deletedAt])
 }
 
 model BlogPost {
-  id              String         @id @default(uuid()) @db.Uuid
+  id              String        @id @default(uuid()) @db.Uuid
   title           String
-  slug            String         @unique
+  slug            String        @unique
   excerpt         String?
   content         String
   publishedAt     DateTime?
@@ -584,12 +792,12 @@ model BlogPost {
   metaDescription String?
   canonicalUrl    String?
   ogImage         String?
-  category        BlogCategory?  @relation(fields: [categoryId], references: [id])
-  categoryId      String?        @db.Uuid
+  category        BlogCategory? @relation(fields: [categoryId], references: [id])
+  categoryId      String?       @db.Uuid
   tags            BlogPostTag[]
   deletedAt       DateTime?
-  createdAt       DateTime       @default(now())
-  updatedAt       DateTime       @default(now())
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @default(now())
 
   @@index([slug])
   @@index([publishedAt])
@@ -604,4 +812,49 @@ model BlogPostTag {
 
   @@id([postId, tagId])
   @@index([tagId])
+}
+
+/// Persistence for retryable background jobs. No runner/queue is wired up
+/// yet (see jobs/types.ts) — this is the durable record a future worker
+/// reads from and writes retry/failure state back to.
+model FailedJob {
+  id          String          @id @default(uuid()) @db.Uuid
+  jobName     String
+  payload     Json
+  status      FailedJobStatus @default(PENDING)
+  attempts    Int             @default(0)
+  maxAttempts Int             @default(5)
+  lastError   String?
+  failedAt    DateTime?
+  nextRetryAt DateTime?
+  completedAt DateTime?
+  createdAt   DateTime        @default(now())
+  updatedAt   DateTime        @updatedAt
+
+  @@index([status])
+  @@index([status, nextRetryAt])
+  @@index([jobName])
+}
+
+/// Transactional outbox: domain writes and the corresponding event row are
+/// committed in the same transaction, so an event can never be lost or
+/// published without its causing write actually having happened. No
+/// dispatcher/worker reads from this table yet — it is written-to only.
+model OutboxEvent {
+  id            String            @id @default(uuid()) @db.Uuid
+  eventType     String
+  aggregateType String
+  aggregateId   String
+  payload       Json
+  status        OutboxEventStatus @default(PENDING)
+  attempts      Int               @default(0)
+  lastError     String?
+  processedAt   DateTime?
+  createdAt     DateTime          @default(now())
+  updatedAt     DateTime          @updatedAt
+
+  @@index([status])
+  @@index([status, createdAt])
+  @@index([aggregateType, aggregateId])
+  @@index([eventType])
 }

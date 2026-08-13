@@ -1,4 +1,4 @@
-import { env } from "@/config/env";
+import { env } from '@/config/env';
 
 /**
  * Shared application configuration.
@@ -12,9 +12,9 @@ export const appConfig = {
     name: env.APP_NAME,
     url: env.APP_URL,
     env: env.NODE_ENV,
-    isProduction: env.NODE_ENV === "production",
-    isDevelopment: env.NODE_ENV === "development",
-    isTest: env.NODE_ENV === "test",
+    isProduction: env.NODE_ENV === 'production',
+    isDevelopment: env.NODE_ENV === 'development',
+    isTest: env.NODE_ENV === 'test',
   },
 
   auth: {
@@ -23,13 +23,17 @@ export const appConfig = {
     baseUrl: env.AUTH_URL ?? env.APP_URL,
     sessionMaxAgeSeconds: 30 * 24 * 60 * 60, // 30 days
     sessionUpdateAgeSeconds: 24 * 60 * 60, // 24 hours
-    useSecureCookies: env.NODE_ENV === "production",
+    useSecureCookies: env.NODE_ENV === 'production',
   },
 
   api: {
     defaultPageSize: 20,
     maxPageSize: 100,
     requestBodyLimitBytes: 2 * 1024 * 1024, // 2MB
+  },
+
+  razorpay: {
+    webhookSecret: env.RAZORPAY_WEBHOOK_SECRET,
   },
 
   logging: {

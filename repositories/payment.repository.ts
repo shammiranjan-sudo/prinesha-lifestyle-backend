@@ -1,12 +1,26 @@
-import { prisma } from "@/lib/db/prisma";
-import type { Prisma } from "@prisma/client";
-import type { OrderStatus, PaymentStatus } from "@prisma/client";
+import { prisma } from '@/lib/db/prisma';
+import type { Prisma } from '@prisma/client';
+import {
+  OrderStatusActorType,
+  type OrderStatus,
+  type PaymentStatus,
+  type WebhookProcessingStatus,
+} from '@prisma/client';
 
 type DbClient = Prisma.TransactionClient | typeof prisma;
 
 function getClient(client?: DbClient) {
   return client ?? prisma;
 }
+
+export interface OrderStatusActor {
+  actorType: OrderStatusActorType;
+  actorId?: string;
+  reason?: string;
+  reference?: string;
+}
+
+const SYSTEM_ACTOR: OrderStatusActor = { actorType: OrderStatusActorType.SYSTEM };
 
 export class PaymentRepository {
   async runInTransaction<T>(callback: (client: Prisma.TransactionClient) => Promise<T>) {
@@ -147,14 +161,148 @@ export class PaymentRepository {
     });
   }
 
-  async updateOrderStatus(orderId: string, status: OrderStatus, paymentStatus: PaymentStatus, client?: DbClient) {
+  /**
+   * Updates order/payment status and atomically appends an
+   * `OrderStatusHistory` row (skipped when `status` is unchanged). Callers
+   * running inside an existing transaction must pass `client`; otherwise
+   * this opens its own transaction so the two writes commit together.
+   */
+  async updateOrderStatus(
+    orderId: string,
+    status: OrderStatus,
+    paymentStatus: PaymentStatus,
+    actor: OrderStatusActor = SYSTEM_ACTOR,
+    client?: DbClient
+  ) {
+    const run = async (db: Prisma.TransactionClient | typeof prisma) => {
+      const current = await db.order.findUniqueOrThrow({
+        where: { id: orderId },
+        select: { status: true },
+      });
+
+      const updated = await db.order.update({
+        where: { id: orderId },
+        data: {
+          status,
+          paymentStatus,
+          paidAt: status === 'PAID' ? new Date() : undefined,
+        },
+      });
+
+      if (current.status !== status) {
+        await db.orderStatusHistory.create({
+          data: {
+            order: { connect: { id: orderId } },
+            previousStatus: current.status,
+            newStatus: status,
+            actorType: actor.actorType,
+            actorId: actor.actorId,
+            reason: actor.reason,
+            reference: actor.reference,
+          },
+        });
+      }
+
+      return updated;
+    };
+
+    if (client) {
+      return run(client);
+    }
+
+    return prisma.$transaction((tx) => run(tx));
+  }
+
+  /** Fetches a payment by its Razorpay `providerPaymentId`, if recorded. */
+  async findPaymentByProviderPaymentId(providerPaymentId: string, client?: DbClient) {
     const db = getClient(client);
-    return db.order.update({
-      where: { id: orderId },
+    return db.payment.findFirst({
+      where: { providerPaymentId },
+      select: {
+        id: true,
+        orderId: true,
+        status: true,
+        amount: true,
+        currency: true,
+        provider: true,
+        providerOrderId: true,
+        providerPaymentId: true,
+        order: {
+          select: {
+            id: true,
+            customerId: true,
+            status: true,
+            paymentStatus: true,
+            total: true,
+            currency: true,
+          },
+        },
+      },
+    });
+  }
+
+  /**
+   * Persists an inbound webhook delivery keyed uniquely on
+   * `(provider, eventId)`. Returns `{ event, alreadyProcessed }` — when a
+   * redelivery of an already-`PROCESSED` event arrives, `alreadyProcessed`
+   * is `true` and the caller should skip reprocessing entirely.
+   */
+  async recordWebhookEvent(
+    data: {
+      provider: string;
+      eventId: string;
+      eventType: string;
+      signature: string | null;
+      signatureValid: boolean;
+      payload: Prisma.InputJsonValue;
+    },
+    client?: DbClient
+  ) {
+    const db = getClient(client);
+
+    const existing = await db.paymentWebhookEvent.findUnique({
+      where: { provider_eventId: { provider: data.provider, eventId: data.eventId } },
+    });
+
+    if (existing) {
+      return { event: existing, alreadyProcessed: existing.status === 'PROCESSED' };
+    }
+
+    const event = await db.paymentWebhookEvent.create({
       data: {
-        status,
-        paymentStatus,
-        paidAt: status === "PAID" ? new Date() : undefined,
+        provider: data.provider,
+        eventId: data.eventId,
+        eventType: data.eventType,
+        signature: data.signature,
+        signatureValid: data.signatureValid,
+        payload: data.payload,
+      },
+    });
+
+    return { event, alreadyProcessed: false };
+  }
+
+  async markWebhookEventStatus(
+    id: string,
+    data: {
+      status: WebhookProcessingStatus;
+      paymentId?: string;
+      orderId?: string;
+      failureReason?: string | null;
+      incrementAttempts?: boolean;
+    },
+    client?: DbClient
+  ) {
+    const db = getClient(client);
+    return db.paymentWebhookEvent.update({
+      where: { id },
+      data: {
+        status: data.status,
+        paymentId: data.paymentId,
+        orderId: data.orderId,
+        failureReason: data.failureReason,
+        processedAt: data.status === 'PROCESSED' ? new Date() : undefined,
+        attempts: data.incrementAttempts ? { increment: 1 } : undefined,
       },
     });
   }

@@ -1,13 +1,27 @@
-import { ConflictError } from "@/lib/errors";
-import { prisma } from "@/lib/db/prisma";
-import type { Prisma } from "@prisma/client";
-import { type OrderStatus, type PaymentStatus } from "@prisma/client";
+import { ConflictError } from '@/lib/errors';
+import { prisma } from '@/lib/db/prisma';
+import type { Prisma } from '@prisma/client';
+import {
+  InventoryTransactionType,
+  OrderStatusActorType,
+  type OrderStatus,
+  type PaymentStatus,
+} from '@prisma/client';
 
 type DbClient = Prisma.TransactionClient | typeof prisma;
 
 function getClient(client?: DbClient) {
   return client ?? prisma;
 }
+
+export interface OrderStatusActor {
+  actorType: OrderStatusActorType;
+  actorId?: string;
+  reason?: string;
+  reference?: string;
+}
+
+const SYSTEM_ACTOR: OrderStatusActor = { actorType: OrderStatusActorType.SYSTEM };
 
 export class OrderRepository {
   async runInTransaction<T>(callback: (client: Prisma.TransactionClient) => Promise<T>) {
@@ -47,7 +61,7 @@ export class OrderRepository {
           },
         },
         items: {
-          orderBy: [{ createdAt: "desc" }],
+          orderBy: [{ createdAt: 'desc' }],
           select: {
             id: true,
             quantity: true,
@@ -115,7 +129,7 @@ export class OrderRepository {
       where: {
         code: {
           equals: code,
-          mode: "insensitive",
+          mode: 'insensitive',
         },
         deletedAt: null,
       },
@@ -134,7 +148,19 @@ export class OrderRepository {
 
   async createOrder(data: Prisma.OrderCreateInput, client?: DbClient) {
     const db = getClient(client);
-    return db.order.create({ data });
+    const order = await db.order.create({ data });
+
+    await db.orderStatusHistory.create({
+      data: {
+        order: { connect: { id: order.id } },
+        previousStatus: null,
+        newStatus: order.status,
+        actorType: OrderStatusActorType.CUSTOMER,
+        reason: 'Order created',
+      },
+    });
+
+    return order;
   }
 
   async createOrderItem(data: Prisma.OrderItemCreateInput, client?: DbClient) {
@@ -157,7 +183,14 @@ export class OrderRepository {
     return db.cartItem.deleteMany({ where: { cartId } });
   }
 
-  async reserveInventory(variantId: string, quantity: number, client?: DbClient) {
+  /**
+   * Atomically decrements on-hand quantity (conditional on sufficient stock
+   * being available, preventing overselling under concurrent requests) and
+   * writes the corresponding `InventoryTransaction` ledger row in the same
+   * call. Callers must invoke this within an existing transaction (`client`)
+   * so the decrement and the ledger entry commit or roll back together.
+   */
+  async reserveInventory(variantId: string, quantity: number, orderId: string, client?: DbClient) {
     const db = getClient(client);
     const result = await db.inventory.updateMany({
       where: {
@@ -170,10 +203,26 @@ export class OrderRepository {
     });
 
     if (result.count !== 1) {
-      throw new ConflictError("Insufficient inventory for requested quantity");
+      throw new ConflictError('Insufficient inventory for requested quantity');
     }
 
-    return result;
+    const inventory = await db.inventory.findUniqueOrThrow({
+      where: { variantId },
+      select: { quantity: true },
+    });
+
+    await db.inventoryTransaction.create({
+      data: {
+        variant: { connect: { id: variantId } },
+        type: InventoryTransactionType.RESERVATION,
+        quantityDelta: -quantity,
+        quantityAfter: inventory.quantity,
+        order: { connect: { id: orderId } },
+        reference: orderId,
+      },
+    });
+
+    return inventory;
   }
 
   async getCustomerOrders(customerId: string, page: number, pageSize: number) {
@@ -181,7 +230,7 @@ export class OrderRepository {
     const [items, total] = await Promise.all([
       prisma.order.findMany({
         where: { customerId, deletedAt: null },
-        orderBy: [{ createdAt: "desc" }],
+        orderBy: [{ createdAt: 'desc' }],
         skip,
         take: pageSize,
         select: {
@@ -234,7 +283,7 @@ export class OrderRepository {
     const [items, total] = await Promise.all([
       prisma.order.findMany({
         where: { deletedAt: null },
-        orderBy: [{ createdAt: "desc" }],
+        orderBy: [{ createdAt: 'desc' }],
         skip,
         take: pageSize,
         include: {
@@ -269,19 +318,61 @@ export class OrderRepository {
     });
   }
 
-  async updateOrderStatus(orderId: string, status: OrderStatus, paymentStatus: PaymentStatus) {
-    return prisma.order.update({
-      where: { id: orderId },
-      data: {
-        status,
-        paymentStatus,
-        confirmedAt: status === "CONFIRMED" ? new Date() : undefined,
-        paidAt: status === "PAID" ? new Date() : undefined,
-        cancelledAt: ["CANCELED", "CANCELLED", "FAILED"].includes(status) ? new Date() : undefined,
-        shippedAt: status === "SHIPPED" ? new Date() : undefined,
-        deliveredAt: status === "DELIVERED" ? new Date() : undefined,
-        refundedAt: status === "REFUNDED" ? new Date() : undefined,
-      },
-    });
+  /**
+   * Updates order/payment status and atomically appends an
+   * `OrderStatusHistory` row (skipped when `status` is unchanged, so
+   * idempotent re-application of the same status is a no-op for history).
+   * Runs in its own transaction when no `client` is supplied so the two
+   * writes always commit together.
+   */
+  async updateOrderStatus(
+    orderId: string,
+    status: OrderStatus,
+    paymentStatus: PaymentStatus,
+    actor: OrderStatusActor = SYSTEM_ACTOR,
+    client?: DbClient
+  ) {
+    const run = async (db: Prisma.TransactionClient | typeof prisma) => {
+      const current = await db.order.findUniqueOrThrow({
+        where: { id: orderId },
+        select: { status: true },
+      });
+
+      const updated = await db.order.update({
+        where: { id: orderId },
+        data: {
+          status,
+          paymentStatus,
+          confirmedAt: status === 'CONFIRMED' ? new Date() : undefined,
+          paidAt: status === 'PAID' ? new Date() : undefined,
+          cancelledAt: ['CANCELLED', 'FAILED'].includes(status) ? new Date() : undefined,
+          shippedAt: status === 'SHIPPED' ? new Date() : undefined,
+          deliveredAt: status === 'DELIVERED' ? new Date() : undefined,
+          refundedAt: status === 'REFUNDED' ? new Date() : undefined,
+        },
+      });
+
+      if (current.status !== status) {
+        await db.orderStatusHistory.create({
+          data: {
+            order: { connect: { id: orderId } },
+            previousStatus: current.status,
+            newStatus: status,
+            actorType: actor.actorType,
+            actorId: actor.actorId,
+            reason: actor.reason,
+            reference: actor.reference,
+          },
+        });
+      }
+
+      return updated;
+    };
+
+    if (client) {
+      return run(client);
+    }
+
+    return prisma.$transaction((tx) => run(tx));
   }
 }

@@ -1,9 +1,19 @@
-import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from "@/lib/errors";
-import { ROLES } from "@/constants";
-import { OrderRepository } from "@/repositories/order.repository";
-import type { AuthenticatedUser } from "@/types";
-import type { OrderCreateInput, AdminOrderStatusUpdateInput, OrderQueryInput } from "@/validators/order.validators";
-import { Prisma, OrderStatus, PaymentStatus, ShipmentStatus } from "@prisma/client";
+import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from '@/lib/errors';
+import { ROLES } from '@/constants';
+import { OrderRepository } from '@/repositories/order.repository';
+import type { AuthenticatedUser } from '@/types';
+import type {
+  OrderCreateInput,
+  AdminOrderStatusUpdateInput,
+  OrderQueryInput,
+} from '@/validators/order.validators';
+import {
+  Prisma,
+  OrderStatus,
+  OrderStatusActorType,
+  PaymentStatus,
+  ShipmentStatus,
+} from '@prisma/client';
 
 type OrderItemShape = {
   id: string;
@@ -78,15 +88,15 @@ function roundCurrency(value: number) {
 
 function mapPaymentStatus(status: OrderStatus): PaymentStatus {
   switch (status) {
-    case "PAID":
-    case "COMPLETED":
-      return "COMPLETED";
-    case "FAILED":
-      return "FAILED";
-    case "REFUNDED":
-      return "REFUNDED";
+    case 'PAID':
+    case 'COMPLETED':
+      return 'COMPLETED';
+    case 'FAILED':
+      return 'FAILED';
+    case 'REFUNDED':
+      return 'REFUNDED';
     default:
-      return "PENDING";
+      return 'PENDING';
   }
 }
 
@@ -105,11 +115,31 @@ export class OrderService {
     }
   }
 
-  private calculateSubtotal(items: Array<{ quantity: number; unitPrice: Prisma.Decimal | number; variant: { price: Prisma.Decimal | number } }>) {
-    return roundCurrency(items.reduce((sum, item) => sum + Number(item.unitPrice ?? item.variant.price) * item.quantity, 0));
+  private calculateSubtotal(
+    items: Array<{
+      quantity: number;
+      unitPrice: Prisma.Decimal | number;
+      variant: { price: Prisma.Decimal | number };
+    }>
+  ) {
+    return roundCurrency(
+      items.reduce(
+        (sum, item) => sum + Number(item.unitPrice ?? item.variant.price) * item.quantity,
+        0
+      )
+    );
   }
 
-  private calculateTax(items: Array<{ quantity: number; unitPrice: Prisma.Decimal | number; variant: { price: Prisma.Decimal | number; product: { gstRate: Prisma.Decimal | number | null; taxInclusive: boolean } } }>) {
+  private calculateTax(
+    items: Array<{
+      quantity: number;
+      unitPrice: Prisma.Decimal | number;
+      variant: {
+        price: Prisma.Decimal | number;
+        product: { gstRate: Prisma.Decimal | number | null; taxInclusive: boolean };
+      };
+    }>
+  ) {
     return roundCurrency(
       items.reduce((sum, item) => {
         const price = Number(item.unitPrice ?? item.variant.price);
@@ -125,7 +155,7 @@ export class OrderService {
         }
 
         return sum + itemTotal * (gstRate / 100);
-      }, 0),
+      }, 0)
     );
   }
 
@@ -139,12 +169,19 @@ export class OrderService {
     return 49.99;
   }
 
-  private calculateDiscount(subtotal: number, coupon: { type: string; amount: Prisma.Decimal | number | null; percentage: number | null } | null) {
+  private calculateDiscount(
+    subtotal: number,
+    coupon: {
+      type: string;
+      amount: Prisma.Decimal | number | null;
+      percentage: number | null;
+    } | null
+  ) {
     if (!coupon) {
       return 0;
     }
 
-    if (coupon.type === "PERCENTAGE") {
+    if (coupon.type === 'PERCENTAGE') {
       const percentage = coupon.percentage ?? 0;
       return roundCurrency(subtotal * (percentage / 100));
     }
@@ -152,23 +189,26 @@ export class OrderService {
     return roundCurrency(Number(coupon.amount ?? 0));
   }
 
-  private validateCoupon(coupon: { active: boolean; startsAt: Date; endsAt: Date } | null, subtotal: number) {
+  private validateCoupon(
+    coupon: { active: boolean; startsAt: Date; endsAt: Date } | null,
+    subtotal: number
+  ) {
     if (!coupon) {
       return;
     }
 
     const now = new Date();
     if (!coupon.active) {
-      throw new ConflictError("Coupon is not active");
+      throw new ConflictError('Coupon is not active');
     }
     if (coupon.startsAt > now) {
-      throw new ConflictError("Coupon is not active yet");
+      throw new ConflictError('Coupon is not active yet');
     }
     if (coupon.endsAt < now) {
-      throw new ConflictError("Coupon has expired");
+      throw new ConflictError('Coupon has expired');
     }
     if (subtotal < 0) {
-      throw new ConflictError("Coupon minimum order value not met");
+      throw new ConflictError('Coupon minimum order value not met');
     }
   }
 
@@ -177,28 +217,36 @@ export class OrderService {
 
     const customer = await this.repository.findCustomerByUserId(user.id);
     if (!customer) {
-      throw new NotFoundError("Customer");
+      throw new NotFoundError('Customer');
     }
 
     return this.repository.runInTransaction(async (tx) => {
       const cart = await this.repository.findCartWithItems(customer.id, tx);
       if (!cart) {
-        throw new NotFoundError("Cart");
+        throw new NotFoundError('Cart');
       }
 
       if (!cart.items.length) {
-        throw new ValidationError("Cart is empty");
+        throw new ValidationError('Cart is empty');
       }
 
-      const shippingAddress = await this.repository.findAddress(customer.id, input.shippingAddressId, tx);
-      const billingAddress = await this.repository.findAddress(customer.id, input.billingAddressId, tx);
+      const shippingAddress = await this.repository.findAddress(
+        customer.id,
+        input.shippingAddressId,
+        tx
+      );
+      const billingAddress = await this.repository.findAddress(
+        customer.id,
+        input.billingAddressId,
+        tx
+      );
 
       if (!shippingAddress) {
-        throw new NotFoundError("Shipping address");
+        throw new NotFoundError('Shipping address');
       }
 
       if (!billingAddress) {
-        throw new NotFoundError("Billing address");
+        throw new NotFoundError('Billing address');
       }
 
       const subtotal = this.calculateSubtotal(cart.items);
@@ -224,11 +272,13 @@ export class OrderService {
       for (const item of cart.items) {
         const inventory = item.variant.inventory?.quantity ?? 0;
         if (inventory < item.quantity) {
-          throw new ConflictError("Insufficient inventory for requested quantity");
+          throw new ConflictError('Insufficient inventory for requested quantity');
         }
       }
 
-      const orderNumber = `ORD-${Date.now()}-${Math.floor(Math.random() * 1000000).toString().padStart(6, "0")}`;
+      const orderNumber = `ORD-${Date.now()}-${Math.floor(Math.random() * 1000000)
+        .toString()
+        .padStart(6, '0')}`;
       let order;
       try {
         order = await this.repository.createOrder(
@@ -240,7 +290,7 @@ export class OrderService {
             billingAddress: { connect: { id: billingAddress.id } },
             status: OrderStatus.PENDING,
             paymentStatus: PaymentStatus.PENDING,
-            currency: "USD",
+            currency: 'INR',
             subtotal,
             tax,
             shippingFee,
@@ -251,17 +301,17 @@ export class OrderService {
             estimatedDeliveryDate: null,
             discount: coupon ? { connect: { id: coupon.id } } : undefined,
           },
-          tx,
+          tx
         );
       } catch (error) {
-        if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
-          throw new ConflictError("An order for this cart has already been created");
+        if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+          throw new ConflictError('An order for this cart has already been created');
         }
         throw error;
       }
 
       for (const item of cart.items) {
-        await this.repository.reserveInventory(item.variant.id, item.quantity, tx);
+        await this.repository.reserveInventory(item.variant.id, item.quantity, order.id, tx);
         await this.repository.createOrderItem(
           {
             order: { connect: { id: order.id } },
@@ -278,25 +328,25 @@ export class OrderService {
             lineTotal: item.unitPrice.mul(item.quantity),
             totalPrice: item.unitPrice.mul(item.quantity),
           },
-          tx,
+          tx
         );
       }
 
       await this.repository.createPayment(
         {
           order: { connect: { id: order.id } },
-          method: "PENDING",
+          method: 'PENDING',
           provider: null,
           providerOrderId: null,
           providerPaymentId: null,
           providerSignature: null,
           status: PaymentStatus.PENDING,
           amount: total,
-          currency: "USD",
+          currency: 'INR',
           failureReason: null,
           idempotencyKey: null,
         },
-        tx,
+        tx
       );
 
       await this.repository.createShipment(
@@ -310,7 +360,7 @@ export class OrderService {
           shipmentStatus: ShipmentStatus.PENDING,
           estimatedDeliveryDate: null,
         },
-        tx,
+        tx
       );
 
       await this.repository.clearCartItems(cart.id, tx);
@@ -323,7 +373,7 @@ export class OrderService {
     this.assertCustomer(user);
     const customer = await this.repository.findCustomerByUserId(user.id);
     if (!customer) {
-      throw new NotFoundError("Customer");
+      throw new NotFoundError('Customer');
     }
 
     const page = query.page ?? 1;
@@ -363,12 +413,12 @@ export class OrderService {
     this.assertCustomer(user);
     const customer = await this.repository.findCustomerByUserId(user.id);
     if (!customer) {
-      throw new NotFoundError("Customer");
+      throw new NotFoundError('Customer');
     }
 
     const order = await this.repository.getCustomerOrderById(customer.id, orderId);
     if (!order) {
-      throw new NotFoundError("Order");
+      throw new NotFoundError('Order');
     }
 
     return this.shapeOrderDetail(order);
@@ -401,22 +451,29 @@ export class OrderService {
     this.assertAdmin(user);
     const order = await this.repository.getAdminOrderById(orderId);
     if (!order) {
-      throw new NotFoundError("Order");
+      throw new NotFoundError('Order');
     }
 
     return this.shapeOrderDetail(order);
   }
 
-  async updateAdminOrderStatus(user: AuthenticatedUser, orderId: string, input: AdminOrderStatusUpdateInput) {
+  async updateAdminOrderStatus(
+    user: AuthenticatedUser,
+    orderId: string,
+    input: AdminOrderStatusUpdateInput
+  ) {
     this.assertAdmin(user);
     const order = await this.repository.getAdminOrderById(orderId);
     if (!order) {
-      throw new NotFoundError("Order");
+      throw new NotFoundError('Order');
     }
 
     const nextStatus = OrderStatus[input.status as keyof typeof OrderStatus];
     const paymentStatus = mapPaymentStatus(nextStatus);
-    const updated = await this.repository.updateOrderStatus(order.id, nextStatus, paymentStatus);
+    const updated = await this.repository.updateOrderStatus(order.id, nextStatus, paymentStatus, {
+      actorType: OrderStatusActorType.ADMIN,
+      actorId: user.id,
+    });
     return this.shapeOrderDetail({
       ...order,
       ...updated,
@@ -426,7 +483,7 @@ export class OrderService {
   private async getOrderDetail(orderId: string) {
     const order = await this.repository.getAdminOrderById(orderId);
     if (!order) {
-      throw new NotFoundError("Order");
+      throw new NotFoundError('Order');
     }
     return this.shapeOrderDetail(order);
   }
