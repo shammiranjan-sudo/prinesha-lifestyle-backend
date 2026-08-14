@@ -4,8 +4,9 @@ generator client {
 }
 
 datasource db {
-  provider = "postgresql"
-  url      = env("DATABASE_URL")
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
 }
 
 enum UserRole {
@@ -414,7 +415,7 @@ model ProductImage {
   product          Product         @relation(fields: [productId], references: [id])
   productId        String          @db.Uuid
   productVariant   ProductVariant? @relation(fields: [productVariantId], references: [id])
-  productVariantId String?
+  productVariantId String?         @db.Uuid
   url              String
   altText          String?
   isPrimary        Boolean         @default(false)

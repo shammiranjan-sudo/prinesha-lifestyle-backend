@@ -27,12 +27,30 @@ const envSchema = z
     APP_URL: z.string().url().default('http://localhost:3000'),
     APP_NAME: z.string().min(1).default('Prinesha Lifestyle'),
 
+    // Supabase Transaction Pooler connection, used by Prisma Client at
+    // runtime (pgbouncer-compatible, safe for serverless/edge connection
+    // volume).
     DATABASE_URL: z
       .string()
       .min(1, 'DATABASE_URL is required')
       .refine((url) => url.startsWith('postgresql://') || url.startsWith('postgres://'), {
         message: 'DATABASE_URL must be a PostgreSQL connection string',
       }),
+
+    // Supabase direct (non-pooled) connection. Not read by application
+    // code — the Prisma CLI reads it straight from the environment (see
+    // `directUrl` in prisma/schema.prisma) for `prisma migrate`/`db push`,
+    // which require a session-mode connection the transaction pooler
+    // doesn't support. Optional at the app-runtime schema level for the
+    // same reason RAZORPAY_WEBHOOK_SECRET is: it's required for its own
+    // workflow (migrations), not for the server process to boot.
+    DIRECT_URL: z
+      .string()
+      .min(1, 'DIRECT_URL must not be empty when set')
+      .refine((url) => url.startsWith('postgresql://') || url.startsWith('postgres://'), {
+        message: 'DIRECT_URL must be a PostgreSQL connection string',
+      })
+      .optional(),
 
     AUTH_SECRET: z.string().min(32, 'AUTH_SECRET must be at least 32 characters'),
     AUTH_URL: z.string().url().optional(),
