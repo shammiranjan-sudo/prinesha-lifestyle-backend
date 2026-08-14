@@ -1,7 +1,7 @@
 import type { NextRequest } from 'next/server';
 import { ApiResponse } from '@/lib/http/api-response';
 import { withErrorHandling } from '@/middleware/with-error-handling';
-import { enforceRateLimit } from '@/lib/rate-limit';
+import { enforceRateLimit, getClientIp } from '@/lib/rate-limit';
 import { ERROR_CODES } from '@/constants/error-codes.constants';
 import { OrderService } from '@/services/order.service';
 import {
@@ -27,12 +27,10 @@ function getOrderNumber(request: NextRequest) {
  * cannot be used to enumerate guest orders.
  */
 export const GET = withErrorHandling(async (request: NextRequest) => {
-  // In-memory, per-instance only — see lib/rate-limit.ts. Guards against
-  // brute-forcing the access token for a known order number; not a
-  // substitute for distributed rate limiting in a multi-instance deployment.
-  const ip =
-    request.headers.get('x-forwarded-for') ?? request.headers.get('x-real-ip') ?? 'unknown';
-  const rl = enforceRateLimit(`guest-order-lookup:${ip}`, 30, 1000 * 60 * 60);
+  // Backed by shared Redis — see lib/rate-limit.ts. Guards against
+  // brute-forcing the access token for a known order number.
+  const ip = getClientIp(request);
+  const rl = await enforceRateLimit(`guest-order-lookup:${ip}`, 30, 1000 * 60 * 60);
   if (!rl.ok) {
     return ApiResponse.error({
       status: 429,

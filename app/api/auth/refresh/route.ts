@@ -1,7 +1,7 @@
 import type { NextRequest } from 'next/server';
 import { ApiResponse } from '@/lib/http/api-response';
 import { withErrorHandling } from '@/middleware/with-error-handling';
-import { enforceRateLimit } from '@/lib/rate-limit';
+import { enforceRateLimit, getClientIp } from '@/lib/rate-limit';
 import { ERROR_CODES } from '@/constants/error-codes.constants';
 import { UnauthorizedError } from '@/lib/errors';
 import { REFRESH_TOKEN_COOKIE_NAME, REFRESH_TOKEN_COOKIE_PATH } from '@/lib/auth/cookies';
@@ -20,11 +20,9 @@ const sessionService = new SessionService();
  * `LoginSession` is still valid.
  */
 export const POST = withErrorHandling(async (request: NextRequest) => {
-  // In-memory, per-instance only — see lib/rate-limit.ts. Not a substitute
-  // for distributed rate limiting in a multi-instance deployment.
-  const ip =
-    request.headers.get('x-forwarded-for') ?? request.headers.get('x-real-ip') ?? 'unknown';
-  const rl = enforceRateLimit(`refresh:${ip}`, 30, 15 * 60 * 1000);
+  // Backed by shared Redis — see lib/rate-limit.ts.
+  const ip = getClientIp(request);
+  const rl = await enforceRateLimit(`refresh:${ip}`, 30, 15 * 60 * 1000);
   if (!rl.ok) {
     return ApiResponse.error({
       status: 429,

@@ -5,7 +5,7 @@ import { validateBody } from '@/validators/validate';
 import * as z from 'zod';
 import { prisma } from '@/lib/db/prisma';
 import bcrypt from 'bcryptjs';
-import { enforceRateLimit } from '@/lib/rate-limit';
+import { enforceRateLimit, getClientIp } from '@/lib/rate-limit';
 import { ERROR_CODES } from '@/constants/error-codes.constants';
 
 const schema = z.object({ email: z.string().email(), token: z.string().min(1) });
@@ -14,11 +14,10 @@ export const POST = withErrorHandling(async (request: NextRequest) => {
   const body = await validateBody(schema, request);
   const normalizedEmail = body.email.trim().toLowerCase();
 
-  // In-memory, per-instance only — see lib/rate-limit.ts. Guards this
+  // Backed by shared Redis — see lib/rate-limit.ts. Guards this
   // token-redemption endpoint the same way reset-password's is guarded.
-  const ip =
-    request.headers.get('x-forwarded-for') ?? request.headers.get('x-real-ip') ?? 'unknown';
-  const rl = enforceRateLimit(`verify-email:${ip}:${normalizedEmail}`, 10, 1000 * 60 * 60);
+  const ip = getClientIp(request);
+  const rl = await enforceRateLimit(`verify-email:${ip}:${normalizedEmail}`, 10, 1000 * 60 * 60);
   if (!rl.ok) {
     return ApiResponse.error({
       status: 429,

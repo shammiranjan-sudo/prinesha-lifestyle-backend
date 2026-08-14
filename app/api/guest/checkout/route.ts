@@ -2,7 +2,7 @@ import type { NextRequest } from 'next/server';
 import { ApiResponse } from '@/lib/http/api-response';
 import { withGuestCart } from '@/lib/guest/with-guest-cart';
 import { withErrorHandling } from '@/middleware/with-error-handling';
-import { enforceRateLimit } from '@/lib/rate-limit';
+import { enforceRateLimit, getClientIp } from '@/lib/rate-limit';
 import { ERROR_CODES } from '@/constants/error-codes.constants';
 import { OrderService } from '@/services/order.service';
 import { guestCheckoutSchema } from '@/validators/guest-checkout.validators';
@@ -16,13 +16,9 @@ const log = createLogger('api:guest-checkout');
 
 export const POST = withErrorHandling(
   withGuestCart(async (request: NextRequest, _context: unknown, guestToken) => {
-    // In-memory, per-instance only — see lib/rate-limit.ts. This is a basic
-    // abuse deterrent, not production-grade distributed rate limiting; a
-    // real deployment behind multiple instances needs a shared store
-    // (e.g. Redis) for this to hold under load.
-    const ip =
-      request.headers.get('x-forwarded-for') ?? request.headers.get('x-real-ip') ?? 'unknown';
-    const rl = enforceRateLimit(`guest-checkout:${ip}`, 10, 1000 * 60 * 60);
+    // Backed by shared Redis — see lib/rate-limit.ts.
+    const ip = getClientIp(request);
+    const rl = await enforceRateLimit(`guest-checkout:${ip}`, 10, 1000 * 60 * 60);
     if (!rl.ok) {
       return ApiResponse.error({
         status: 429,

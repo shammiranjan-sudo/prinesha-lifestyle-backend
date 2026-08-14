@@ -72,6 +72,23 @@ const envSchema = z
       .string()
       .min(1, 'RAZORPAY_WEBHOOK_SECRET must not be empty when set')
       .optional(),
+
+    // Upstash Redis (REST API) — shared, cross-instance store for
+    // lib/rate-limit.ts, replacing the old in-memory Map that couldn't work
+    // correctly across Vercel serverless instances. Optional at the schema
+    // level for the same reason RAZORPAY_WEBHOOK_SECRET is: local
+    // development can run without it. Unlike a missing webhook secret
+    // though, rate-limited endpoints fail closed (503) when these are unset
+    // or Redis is unreachable, rather than silently allowing unlimited
+    // requests — see lib/rate-limit.ts.
+    UPSTASH_REDIS_REST_URL: z
+      .string()
+      .url('UPSTASH_REDIS_REST_URL must be a valid URL')
+      .optional(),
+    UPSTASH_REDIS_REST_TOKEN: z
+      .string()
+      .min(1, 'UPSTASH_REDIS_REST_TOKEN must not be empty when set')
+      .optional(),
   })
   .superRefine((value, ctx) => {
     if (value.NODE_ENV === 'production') {

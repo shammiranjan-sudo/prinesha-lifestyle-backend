@@ -5,7 +5,7 @@ import { validateBody } from '@/validators/validate';
 import * as z from 'zod';
 import bcrypt from 'bcryptjs';
 import { prisma } from '@/lib/db/prisma';
-import { enforceRateLimit } from '@/lib/rate-limit';
+import { enforceRateLimit, getClientIp } from '@/lib/rate-limit';
 import { ERROR_CODES } from '@/constants/error-codes.constants';
 
 const schema = z.object({
@@ -21,10 +21,9 @@ export const POST = withErrorHandling(async (request: NextRequest) => {
   // The request-side (POST /api/auth/forgot-password) was already rate
   // limited; this — the token-redemption side — was not, leaving token
   // brute-forcing (however infeasible against a 122-bit token) unguarded.
-  // In-memory, per-instance only — see lib/rate-limit.ts.
-  const ip =
-    request.headers.get('x-forwarded-for') ?? request.headers.get('x-real-ip') ?? 'unknown';
-  const rl = enforceRateLimit(`reset-password:${ip}:${normalizedEmail}`, 10, 1000 * 60 * 60);
+  // Backed by shared Redis — see lib/rate-limit.ts.
+  const ip = getClientIp(request);
+  const rl = await enforceRateLimit(`reset-password:${ip}:${normalizedEmail}`, 10, 1000 * 60 * 60);
   if (!rl.ok) {
     return ApiResponse.error({
       status: 429,

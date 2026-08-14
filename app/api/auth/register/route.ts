@@ -7,7 +7,7 @@ import bcrypt from "bcryptjs";
 import { prisma } from "@/lib/db/prisma";
 import { sendEmail } from "@/emails/mailer";
 import { appConfig } from "@/config/app.config";
-import { enforceRateLimit } from "@/lib/rate-limit";
+import { enforceRateLimit, getClientIp } from "@/lib/rate-limit";
 import { ERROR_CODES } from "@/constants/error-codes.constants";
 
 const schema = z.object({ name: z.string().min(1), email: z.string().email(), password: z.string().min(8) });
@@ -16,8 +16,8 @@ export const POST = withErrorHandling(async (request: NextRequest) => {
   const body = await validateBody(schema, request);
 
   const normalizedEmail = body.email.trim().toLowerCase();
-  const ip = request.headers.get("x-forwarded-for") ?? request.headers.get("x-real-ip") ?? "unknown";
-  const rl = enforceRateLimit(`register:${ip}`);
+  const ip = getClientIp(request);
+  const rl = await enforceRateLimit(`register:${ip}`);
   if (!rl.ok) return ApiResponse.error({ status: 429, code: ERROR_CODES.RATE_LIMITED, message: "Too many requests" });
   const existing = await prisma.user.findUnique({ where: { email: normalizedEmail } });
   if (existing) {

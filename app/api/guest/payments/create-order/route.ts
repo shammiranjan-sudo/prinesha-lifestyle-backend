@@ -1,7 +1,7 @@
 import type { NextRequest } from 'next/server';
 import { ApiResponse } from '@/lib/http/api-response';
 import { withErrorHandling } from '@/middleware/with-error-handling';
-import { enforceRateLimit } from '@/lib/rate-limit';
+import { enforceRateLimit, getClientIp } from '@/lib/rate-limit';
 import { ERROR_CODES } from '@/constants/error-codes.constants';
 import { PaymentService } from '@/services/payment.service';
 import { guestCreateRazorpayOrderSchema } from '@/validators/guest-checkout.validators';
@@ -18,11 +18,9 @@ const paymentService = new PaymentService();
  * Razorpay order-creation code path the authenticated flow uses.
  */
 export const POST = withErrorHandling(async (request: NextRequest) => {
-  // In-memory, per-instance only — see lib/rate-limit.ts. Not a substitute
-  // for distributed rate limiting in a multi-instance deployment.
-  const ip =
-    request.headers.get('x-forwarded-for') ?? request.headers.get('x-real-ip') ?? 'unknown';
-  const rl = enforceRateLimit(`guest-payment-create:${ip}`, 20, 1000 * 60 * 60);
+  // Backed by shared Redis — see lib/rate-limit.ts.
+  const ip = getClientIp(request);
+  const rl = await enforceRateLimit(`guest-payment-create:${ip}`, 20, 1000 * 60 * 60);
   if (!rl.ok) {
     return ApiResponse.error({
       status: 429,

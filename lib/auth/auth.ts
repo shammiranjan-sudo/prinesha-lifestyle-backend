@@ -5,7 +5,8 @@ import { appConfig } from '@/config/app.config';
 import { ROLES, type Role } from '@/constants';
 import { credentialsSchema, verifyCredentials } from '@/lib/auth/verify-credentials';
 import { prisma } from '@/lib/db/prisma';
-import { enforceRateLimit } from '@/lib/rate-limit';
+import { enforceRateLimit, getClientIp } from '@/lib/rate-limit';
+import { ServiceUnavailableError } from '@/lib/errors';
 import { createLogger } from '@/lib/logger';
 import { AUTH_COOKIE_NAMES } from '@/lib/auth/cookies';
 import { SessionService } from '@/services/session.service';
@@ -75,19 +76,37 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
         if (!parsed.success) return null;
 
         const normalizedEmail = parsed.data.email.trim().toLowerCase();
-        const ip =
-          request.headers.get('x-forwarded-for') ?? request.headers.get('x-real-ip') ?? 'unknown';
+        const ip = getClientIp(request);
 
         // Two tiers: a per-account limit (credential stuffing / brute force
         // against one email) and a broader per-IP limit (spraying many
-        // emails from one source). In-memory, per-instance only — see
-        // lib/rate-limit.ts; not a substitute for a shared store under
-        // horizontal scaling.
-        const perAccount = enforceRateLimit(`login:${ip}:${normalizedEmail}`, 10, 15 * 60 * 1000);
-        const perIp = enforceRateLimit(`login-ip:${ip}`, 30, 15 * 60 * 1000);
-        if (!perAccount.ok || !perIp.ok) {
-          log.warn({ ip }, 'Login rate limit exceeded');
-          return null;
+        // emails from one source). Backed by shared Redis — see
+        // lib/rate-limit.ts.
+        //
+        // NextAuth's authorize() can only signal failure by returning null
+        // (it doesn't route through our ApiResponse/handleApiError
+        // envelope), so a Redis outage is treated the same way an
+        // exceeded limit already was: deny this login attempt rather than
+        // let it through. This fails closed without inventing a new
+        // error-propagation path through a system that doesn't support
+        // our AppError envelope.
+        try {
+          const perAccount = await enforceRateLimit(
+            `login:${ip}:${normalizedEmail}`,
+            10,
+            15 * 60 * 1000
+          );
+          const perIp = await enforceRateLimit(`login-ip:${ip}`, 30, 15 * 60 * 1000);
+          if (!perAccount.ok || !perIp.ok) {
+            log.warn({ ip }, 'Login rate limit exceeded');
+            return null;
+          }
+        } catch (error) {
+          if (error instanceof ServiceUnavailableError) {
+            log.error({ ip }, 'Rate limiter unavailable; denying login attempt');
+            return null;
+          }
+          throw error;
         }
 
         const identity = await verifyCredentials(parsed.data);

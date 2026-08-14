@@ -36,6 +36,11 @@ export const appConfig = {
     webhookSecret: env.RAZORPAY_WEBHOOK_SECRET,
   },
 
+  upstash: {
+    redisUrl: env.UPSTASH_REDIS_REST_URL,
+    redisToken: env.UPSTASH_REDIS_REST_TOKEN,
+  },
+
   logging: {
     level: env.LOG_LEVEL,
   },
